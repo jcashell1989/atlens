@@ -1,0 +1,1566 @@
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sqlx::{Column, PgPool, QueryBuilder, Row, TypeInfo, postgres::PgPoolOptions};
+use std::collections::{BTreeMap, HashMap};
+
+use crate::embed::{Embedder, to_pgvector_literal};
+use crate::extract::{chunk_text, extract_blob_refs, extract_created_at, extract_search_text};
+
+const CHUNK_TARGET_CHARS: usize = 1500;
+const CHUNK_OVERLAP_CHARS: usize = 200;
+
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionStat {
+    pub space_uri: String,
+    pub repo_did: String,
+    pub collection: String,
+    pub active_records: i64,
+    pub deleted_records: i64,
+    pub records_with_blobs: i64,
+    pub earliest_record: Option<DateTime<Utc>>,
+    pub latest_record: Option<DateTime<Utc>>,
+    pub last_indexed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldSchema {
+    pub field: String,
+    pub types: Vec<String>,
+    pub non_null_count: usize,
+    pub sample_values: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionDescription {
+    pub collection: String,
+    pub space_uri: Option<String>,
+    pub sampled_records: usize,
+    pub fields: Vec<FieldSchema>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    #[default]
+    Fts,
+    Vector,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueryParams {
+    pub space_uri: Option<String>,
+    pub repo_did: Option<String>,
+    pub collection: Option<String>,
+    /// JSONB containment filter (`record @> contains`) backed by GIN `jsonb_path_ops`.
+    pub contains: Option<Value>,
+    /// Search query (uses `mode`: fts | vector | hybrid).
+    pub q: Option<String>,
+    /// Search mode: `fts` (default), `vector` (pgvector cosine), or `hybrid` (RRF fusion).
+    pub mode: Option<SearchMode>,
+    /// Case-insensitive exact substring / code symbol search (pg_trgm).
+    pub substring: Option<String>,
+    /// Whether to include blob chunks in search (default true).
+    pub search_blobs: Option<bool>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordHit {
+    pub space_uri: String,
+    pub repo_did: String,
+    pub collection: String,
+    pub rkey: String,
+    pub cid: String,
+    pub record: Value,
+    pub blob_cids: Vec<String>,
+    pub record_created_at: Option<DateTime<Utc>>,
+    pub indexed_at: DateTime<Utc>,
+    pub rank: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fts_rank: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_similarity: Option<f32>,
+    pub snippet: Option<String>,
+    pub matched_blob_cid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_chunk_index: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregateParams {
+    /// Dot-separated JSON field path to group by (e.g. "harness", "project", "meta.env").
+    pub group_by: String,
+    pub space_uri: Option<String>,
+    pub collection: Option<String>,
+    pub contains: Option<Value>,
+    pub q: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    /// Optional numeric JSON field path to sum/avg (e.g. "durationSeconds", "messageCount").
+    pub sum_field: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregateBucket {
+    pub key: String,
+    pub count: i64,
+    pub sum_value: Option<f64>,
+    pub avg_value: Option<f64>,
+    pub earliest: Option<DateTime<Utc>>,
+    pub latest: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordDetail {
+    pub space_uri: String,
+    pub repo_did: String,
+    pub collection: String,
+    pub rkey: String,
+    pub cid: String,
+    pub record: Value,
+    pub record_created_at: Option<DateTime<Utc>>,
+    pub blobs: Vec<BlobDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobDetail {
+    pub cid: String,
+    pub mime_type: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub char_count: i32,
+    pub text_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncCursor {
+    pub space_uri: String,
+    pub repo_did: String,
+    pub last_rev: Option<String>,
+    pub last_cursor: Option<String>,
+    pub records_synced: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedReport {
+    pub model: String,
+    pub dims: Option<usize>,
+    pub chunks_embedded: usize,
+    pub hnsw_index: Option<String>,
+}
+
+impl Store {
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(database_url)
+            .await
+            .context("Failed to connect to PostgreSQL")?;
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub async fn migrate(&self) -> Result<()> {
+        sqlx::migrate!("./migrations")
+            .run(&self.pool)
+            .await
+            .context("Failed to run Postgres migrations")?;
+        Ok(())
+    }
+
+    pub async fn upsert_record(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+        cid: &str,
+        rev: Option<&str>,
+        record: &Value,
+    ) -> Result<Vec<crate::extract::BlobRef>> {
+        let search_text = extract_search_text(record);
+        let blob_refs = extract_blob_refs(record);
+        let blob_cids: Vec<String> = blob_refs.iter().map(|b| b.cid.clone()).collect();
+        let created_at = extract_created_at(record);
+
+        sqlx::query(
+            r#"
+            INSERT INTO atproto_records (
+                space_uri, repo_did, collection, rkey, cid, rev,
+                record, search_text, blob_cids, record_created_at, indexed_at, deleted_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), NULL)
+            ON CONFLICT (space_uri, repo_did, collection, rkey)
+            DO UPDATE SET
+                cid = EXCLUDED.cid,
+                rev = EXCLUDED.rev,
+                record = EXCLUDED.record,
+                search_text = EXCLUDED.search_text,
+                blob_cids = EXCLUDED.blob_cids,
+                record_created_at = EXCLUDED.record_created_at,
+                indexed_at = now(),
+                deleted_at = NULL
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .bind(cid)
+        .bind(rev)
+        .bind(record)
+        .bind(&search_text)
+        .bind(&blob_cids)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .context("Failed to upsert record")?;
+
+        // Index metadata text chunks (`blob_cid = ""`)
+        self.replace_chunks(space_uri, repo_did, collection, rkey, "", &search_text)
+            .await?;
+
+        Ok(blob_refs)
+    }
+
+    pub async fn tombstone_record(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+        rev: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE atproto_records
+            SET deleted_at = now(), rev = COALESCE($5, rev), indexed_at = now()
+            WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .bind(rev)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4",
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn blob_exists(&self, space_uri: &str, repo_did: &str, cid: &str) -> Result<bool> {
+        let row = sqlx::query(
+            "SELECT 1 FROM atproto_blobs WHERE space_uri = $1 AND repo_did = $2 AND cid = $3",
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(cid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_blob(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+        cid: &str,
+        mime_type: Option<&str>,
+        size_bytes: Option<i64>,
+        text_content: Option<&str>,
+    ) -> Result<()> {
+        let char_count = text_content.map(|s| s.chars().count() as i32).unwrap_or(0);
+        sqlx::query(
+            r#"
+            INSERT INTO atproto_blobs (
+                space_uri, repo_did, cid, mime_type, size_bytes, text_content, char_count, extracted_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+            ON CONFLICT (space_uri, repo_did, cid)
+            DO UPDATE SET
+                mime_type = EXCLUDED.mime_type,
+                size_bytes = EXCLUDED.size_bytes,
+                text_content = EXCLUDED.text_content,
+                char_count = EXCLUDED.char_count,
+                extracted_at = now()
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(cid)
+        .bind(mime_type)
+        .bind(size_bytes)
+        .bind(text_content)
+        .bind(char_count)
+        .execute(&self.pool)
+        .await?;
+
+        if let Some(text) = text_content {
+            self.replace_chunks(space_uri, repo_did, collection, rkey, cid, text)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn ensure_blob_chunks_for_record(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+        cid: &str,
+    ) -> Result<()> {
+        let exists = sqlx::query(
+            "SELECT 1 FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4 AND blob_cid = $5 LIMIT 1",
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .bind(cid)
+        .fetch_optional(&self.pool)
+        .await?;
+        if exists.is_some() {
+            return Ok(());
+        }
+        let text: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT text_content FROM atproto_blobs WHERE space_uri = $1 AND repo_did = $2 AND cid = $3",
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(cid)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(Some(content)) = text {
+            self.replace_chunks(space_uri, repo_did, collection, rkey, cid, &content)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn replace_chunks(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+        blob_cid: &str,
+        text: &str,
+    ) -> Result<usize> {
+        let chunks = chunk_text(text, CHUNK_TARGET_CHARS, CHUNK_OVERLAP_CHARS);
+        let mut tx = self.pool.begin().await?;
+
+        // Trim any tail chunks if the updated text became shorter.
+        sqlx::query(
+            "DELETE FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4 AND blob_cid = $5 AND chunk_index >= $6",
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .bind(blob_cid)
+        .bind(chunks.len() as i32)
+        .execute(&mut *tx)
+        .await?;
+
+        // Upsert chunks while preserving existing pgvector embeddings when content is unchanged.
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let char_count = chunk.chars().count() as i32;
+            sqlx::query(
+                r#"
+                INSERT INTO atproto_chunks (
+                    space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content, char_count
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (space_uri, repo_did, collection, rkey, blob_cid, chunk_index)
+                DO UPDATE SET
+                    content = EXCLUDED.content,
+                    char_count = EXCLUDED.char_count,
+                    embedding = CASE
+                        WHEN atproto_chunks.content = EXCLUDED.content THEN atproto_chunks.embedding
+                        ELSE NULL
+                    END,
+                    embedding_model = CASE
+                        WHEN atproto_chunks.content = EXCLUDED.content THEN atproto_chunks.embedding_model
+                        ELSE NULL
+                    END,
+                    embedding_dims = CASE
+                        WHEN atproto_chunks.content = EXCLUDED.content THEN atproto_chunks.embedding_dims
+                        ELSE NULL
+                    END
+                "#,
+            )
+            .bind(space_uri)
+            .bind(repo_did)
+            .bind(collection)
+            .bind(rkey)
+            .bind(blob_cid)
+            .bind(idx as i32)
+            .bind(chunk)
+            .bind(char_count)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(chunks.len())
+    }
+
+    /// Embeds chunks that lack an embedding for `embedder.model` in batches and
+    /// creates a partial HNSW index for the resulting vector dimensionality.
+    pub async fn embed_pending_chunks(
+        &self,
+        embedder: &Embedder,
+        batch_size: usize,
+        max_chunks: Option<usize>,
+        concurrency: usize,
+        lead_only: bool,
+    ) -> Result<EmbedReport> {
+        let batch_size = batch_size.clamp(1, 128);
+        let mut total_embedded = 0usize;
+        let mut detected_dims: Option<usize> = None;
+        let concurrency = concurrency.clamp(1, 16);
+
+        loop {
+            let remaining = max_chunks.map(|m| m.saturating_sub(total_embedded));
+            if remaining == Some(0) {
+                break;
+            }
+            let super_batch = batch_size * concurrency;
+            let fetch_limit = remaining
+                .map(|r| r.min(super_batch))
+                .unwrap_or(super_batch) as i64;
+
+            let sql = if lead_only {
+                r#"
+                SELECT space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content
+                FROM atproto_chunks
+                WHERE (embedding IS NULL OR embedding_model IS DISTINCT FROM $1)
+                  AND blob_cid = '' AND chunk_index = 0
+                ORDER BY created_at DESC
+                LIMIT $2
+                "#
+            } else {
+                r#"
+                SELECT space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content
+                FROM atproto_chunks
+                WHERE embedding IS NULL OR embedding_model IS DISTINCT FROM $1
+                ORDER BY (blob_cid <> '') ASC, chunk_index ASC, created_at DESC
+                LIMIT $2
+                "#
+            };
+
+            let rows = sqlx::query(sql)
+                .bind(&embedder.model)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await?;
+
+            if rows.is_empty() {
+                break;
+            }
+
+            // Partition rows into up to `concurrency` parallel embedding HTTP requests
+            let mut groups: Vec<Vec<(String, String, String, String, String, i32, String)>> =
+                Vec::new();
+            for chunk_rows in rows.chunks(batch_size) {
+                groups.push(
+                    chunk_rows
+                        .iter()
+                        .map(|r| {
+                            (
+                                r.get::<String, _>("space_uri"),
+                                r.get::<String, _>("repo_did"),
+                                r.get::<String, _>("collection"),
+                                r.get::<String, _>("rkey"),
+                                r.get::<String, _>("blob_cid"),
+                                r.get::<i32, _>("chunk_index"),
+                                r.get::<String, _>("content"),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+
+            let mut set = tokio::task::JoinSet::new();
+            for group in groups {
+                let emb = embedder.clone();
+                set.spawn(async move {
+                    let inputs: Vec<String> = group.iter().map(|g| g.6.clone()).collect();
+                    let vecs = emb.embed_batch(&inputs).await?;
+                    Ok::<_, anyhow::Error>((group, vecs))
+                });
+            }
+
+            let mut tx = self.pool.begin().await?;
+            while let Some(joined) = set.join_next().await {
+                let (group, vectors) = joined??;
+                for (item, vec) in group.into_iter().zip(vectors.into_iter()) {
+                    let dims = vec.len();
+                    detected_dims = Some(dims);
+                    let vec_lit = to_pgvector_literal(&vec);
+                    sqlx::query(
+                        r#"
+                        UPDATE atproto_chunks
+                        SET embedding = $1::vector, embedding_model = $2, embedding_dims = $3
+                        WHERE space_uri = $4 AND repo_did = $5 AND collection = $6
+                          AND rkey = $7 AND blob_cid = $8 AND chunk_index = $9
+                        "#,
+                    )
+                    .bind(&vec_lit)
+                    .bind(&embedder.model)
+                    .bind(dims as i32)
+                    .bind(&item.0)
+                    .bind(&item.1)
+                    .bind(&item.2)
+                    .bind(&item.3)
+                    .bind(&item.4)
+                    .bind(item.5)
+                    .execute(&mut *tx)
+                    .await?;
+                    total_embedded += 1;
+                }
+            }
+            tx.commit().await?;
+        }
+
+        let hnsw_index = if let Some(dims) = detected_dims {
+            if dims > 0 && dims <= 2000 {
+                let idx_name = format!("idx_atproto_chunks_hnsw_{dims}");
+                let ddl = format!(
+                    "CREATE INDEX IF NOT EXISTS {idx_name} ON atproto_chunks USING hnsw ((embedding::vector({dims})) vector_cosine_ops) WHERE embedding_dims = {dims}"
+                );
+                sqlx::query(&ddl).execute(&self.pool).await?;
+                Some(idx_name)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(EmbedReport {
+            model: embedder.model.clone(),
+            dims: detected_dims,
+            chunks_embedded: total_embedded,
+            hnsw_index,
+        })
+    }
+
+    pub async fn get_cursor(&self, space_uri: &str, repo_did: &str) -> Result<Option<SyncCursor>> {
+        let row = sqlx::query(
+            "SELECT space_uri, repo_did, last_rev, last_cursor, records_synced FROM sync_cursors WHERE space_uri = $1 AND repo_did = $2",
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| SyncCursor {
+            space_uri: r.get("space_uri"),
+            repo_did: r.get("repo_did"),
+            last_rev: r.get("last_rev"),
+            last_cursor: r.get("last_cursor"),
+            records_synced: r.get("records_synced"),
+        }))
+    }
+
+    pub async fn save_cursor(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        last_rev: Option<&str>,
+        last_cursor: Option<&str>,
+        delta_records: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO sync_cursors (space_uri, repo_did, last_rev, last_cursor, records_synced, updated_at)
+            VALUES ($1, $2, $3, $4, $5, now())
+            ON CONFLICT (space_uri, repo_did)
+            DO UPDATE SET
+                last_rev = COALESCE(EXCLUDED.last_rev, sync_cursors.last_rev),
+                last_cursor = EXCLUDED.last_cursor,
+                records_synced = sync_cursors.records_synced + EXCLUDED.records_synced,
+                updated_at = now()
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(last_rev)
+        .bind(last_cursor)
+        .bind(delta_records)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_collections(&self) -> Result<Vec<CollectionStat>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT space_uri, repo_did, collection, active_records, deleted_records,
+                   records_with_blobs, earliest_record, latest_record, last_indexed_at
+            FROM v_collection_stats
+            ORDER BY active_records DESC, collection ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| CollectionStat {
+                space_uri: r.get("space_uri"),
+                repo_did: r.get("repo_did"),
+                collection: r.get("collection"),
+                active_records: r.get("active_records"),
+                deleted_records: r.get("deleted_records"),
+                records_with_blobs: r.get("records_with_blobs"),
+                earliest_record: r.get("earliest_record"),
+                latest_record: r.get("latest_record"),
+                last_indexed_at: r.get("last_indexed_at"),
+            })
+            .collect())
+    }
+
+    pub async fn describe_collection(
+        &self,
+        collection: &str,
+        space_uri: Option<&str>,
+    ) -> Result<CollectionDescription> {
+        let mut qb = QueryBuilder::new(
+            "SELECT record FROM atproto_records WHERE deleted_at IS NULL AND collection = ",
+        );
+        qb.push_bind(collection);
+        if let Some(space) = space_uri {
+            qb.push(" AND space_uri = ");
+            qb.push_bind(space);
+        }
+        qb.push(" ORDER BY record_created_at DESC NULLS LAST, indexed_at DESC LIMIT 500");
+
+        let rows = qb.build().fetch_all(&self.pool).await?;
+        let sampled_records = rows.len();
+
+        #[derive(Default)]
+        struct Acc {
+            types: BTreeMap<String, usize>,
+            non_null: usize,
+            samples: Vec<Value>,
+        }
+
+        let mut fields: BTreeMap<String, Acc> = BTreeMap::new();
+        for row in rows {
+            let rec: Value = row.get("record");
+            if let Some(obj) = rec.as_object() {
+                for (k, v) in obj {
+                    if k == "$type" {
+                        continue;
+                    }
+                    let acc = fields.entry(k.clone()).or_default();
+                    let ty = json_type_name(v);
+                    *acc.types.entry(ty.to_string()).or_insert(0) += 1;
+                    if !v.is_null() {
+                        acc.non_null += 1;
+                        if acc.samples.len() < 4 && !acc.samples.contains(v) {
+                            let sample = match v {
+                                Value::String(s) if s.len() > 100 => Value::String(format!(
+                                    "{}...",
+                                    &s.chars().take(100).collect::<String>()
+                                )),
+                                _ => v.clone(),
+                            };
+                            acc.samples.push(sample);
+                        }
+                    }
+                }
+            }
+        }
+
+        let field_schemas = fields
+            .into_iter()
+            .map(|(field, acc)| FieldSchema {
+                field,
+                types: acc.types.into_keys().collect(),
+                non_null_count: acc.non_null,
+                sample_values: acc.samples,
+            })
+            .collect();
+
+        Ok(CollectionDescription {
+            collection: collection.to_string(),
+            space_uri: space_uri.map(ToString::to_string),
+            sampled_records,
+            fields: field_schemas,
+        })
+    }
+
+    pub async fn query_records(
+        &self,
+        params: &QueryParams,
+        embedder: Option<&Embedder>,
+    ) -> Result<Vec<RecordHit>> {
+        let mode = params.mode.unwrap_or(if embedder.is_some() {
+            SearchMode::Hybrid
+        } else {
+            SearchMode::Fts
+        });
+        let q = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match (mode, q) {
+            (SearchMode::Vector, Some(q_str)) => {
+                let emb = embedder.ok_or_else(|| {
+                    anyhow!("Vector search requires --embed-url / EMBED_URL to be configured")
+                })?;
+                self.query_vector(params, q_str, emb).await
+            }
+            (SearchMode::Hybrid, Some(q_str)) => match embedder {
+                Some(emb) => match self.query_hybrid(params, q_str, emb).await {
+                    Ok(hits) => Ok(hits),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Hybrid embedding request failed; falling back to chunked FTS"
+                        );
+                        self.query_fts_or_filter(params).await
+                    }
+                },
+                None => self.query_fts_or_filter(params).await,
+            },
+            _ => self.query_fts_or_filter(params).await,
+        }
+    }
+
+    async fn query_fts_or_filter(&self, params: &QueryParams) -> Result<Vec<RecordHit>> {
+        let limit = params.limit.unwrap_or(25).clamp(1, 200);
+        let offset = params.offset.unwrap_or(0).max(0);
+        let search_blobs = params.search_blobs.unwrap_or(true);
+        let q = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sub = params
+            .substring
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Fast chunk-based path when searching with `q` or `substring`
+        if q.is_some() || sub.is_some() {
+            let mut qb = QueryBuilder::new(
+                "WITH best_chunks AS (SELECT DISTINCT ON (c.space_uri, c.repo_did, c.collection, c.rkey) \
+                 c.space_uri, c.repo_did, c.collection, c.rkey, c.blob_cid, c.chunk_index, c.content, ",
+            );
+            if let Some(q_str) = q {
+                qb.push("ts_rank_cd(c.search_vec, websearch_to_tsquery('english', ");
+                qb.push_bind(q_str);
+                qb.push("))::real AS rank ");
+            } else {
+                qb.push("NULL::real AS rank ");
+            }
+            qb.push("FROM atproto_chunks c JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) WHERE r.deleted_at IS NULL");
+
+            if !search_blobs {
+                qb.push(" AND c.blob_cid = ''");
+            }
+            push_record_filters(&mut qb, params);
+
+            if let Some(q_str) = q {
+                qb.push(" AND (c.search_vec @@ websearch_to_tsquery('english', ");
+                qb.push_bind(q_str);
+                qb.push(") OR (c.blob_cid = '' AND c.chunk_index = 0 AND LOWER(r.rkey) = LOWER(");
+                qb.push_bind(q_str);
+                qb.push(")))");
+            }
+            if let Some(sub_str) = sub {
+                let pattern = format!("%{}%", escape_like(sub_str));
+                qb.push(" AND c.content ILIKE ");
+                qb.push_bind(pattern);
+                qb.push(" ESCAPE '\\'");
+            }
+
+            if q.is_some() {
+                qb.push(" ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, rank DESC, c.chunk_index ASC");
+            } else {
+                qb.push(" ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, c.chunk_index ASC");
+            }
+            qb.push("), ranked AS (SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, r.record_created_at, r.indexed_at, ");
+            if let Some(q_str) = q {
+                let title_like = format!("%{}%", escape_like(q_str));
+                qb.push("(COALESCE(bc.rank, 0.0) + CASE WHEN LOWER(r.rkey) = LOWER(");
+                qb.push_bind(q_str);
+                qb.push(") THEN 10.0 ELSE 0.0 END + CASE WHEN LOWER(COALESCE(r.record->>'title', r.record->>'name', '')) = LOWER(");
+                qb.push_bind(q_str);
+                qb.push(") THEN 5.0 WHEN COALESCE(r.record->>'title', r.record->>'name', '') ILIKE ");
+                qb.push_bind(title_like);
+                qb.push(" ESCAPE '\\' THEN 1.0 ELSE 0.0 END + CASE WHEN bc.blob_cid = '' THEN 0.05 ELSE 0.0 END)::real AS rank, ");
+            } else {
+                qb.push("bc.rank, ");
+            }
+            qb.push("bc.blob_cid, bc.chunk_index, bc.content FROM best_chunks bc JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) ");
+            if q.is_some() {
+                qb.push("ORDER BY rank DESC NULLS LAST, r.record_created_at DESC NULLS LAST ");
+            } else {
+                qb.push("ORDER BY r.record_created_at DESC NULLS LAST, r.indexed_at DESC ");
+            }
+            qb.push("LIMIT ");
+            qb.push_bind(limit);
+            qb.push(" OFFSET ");
+            qb.push_bind(offset);
+
+            qb.push(") SELECT space_uri, repo_did, collection, rkey, cid, record, blob_cids, record_created_at, indexed_at, rank, NULLIF(blob_cid, '') AS matched_blob_cid, chunk_index AS matched_chunk_index, ");
+            if let Some(q_str) = q {
+                qb.push("ts_headline('english', content, websearch_to_tsquery('english', ");
+                qb.push_bind(q_str);
+                qb.push("), 'MaxFragments=2, MaxWords=26, MinWords=8') AS snippet ");
+            } else {
+                qb.push("LEFT(content, 240) AS snippet ");
+            }
+            qb.push("FROM ranked");
+
+            let rows = qb.build().fetch_all(&self.pool).await?;
+            return Ok(rows
+                .into_iter()
+                .map(|r| {
+                    let rank: Option<f32> = r.get("rank");
+                    RecordHit {
+                        space_uri: r.get("space_uri"),
+                        repo_did: r.get("repo_did"),
+                        collection: r.get("collection"),
+                        rkey: r.get("rkey"),
+                        cid: r.get("cid"),
+                        record: r.get("record"),
+                        blob_cids: r.get("blob_cids"),
+                        record_created_at: r.get("record_created_at"),
+                        indexed_at: r.get("indexed_at"),
+                        rank,
+                        fts_rank: rank,
+                        vector_similarity: None,
+                        snippet: r.get("snippet"),
+                        matched_blob_cid: r.get("matched_blob_cid"),
+                        matched_chunk_index: r.get("matched_chunk_index"),
+                    }
+                })
+                .collect());
+        }
+
+        // Structured filter-only path (no text search)
+        let mut qb = QueryBuilder::new(
+            "SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, r.record_created_at, r.indexed_at \
+             FROM atproto_records r WHERE r.deleted_at IS NULL",
+        );
+        push_record_filters(&mut qb, params);
+        qb.push(" ORDER BY r.record_created_at DESC NULLS LAST, r.indexed_at DESC LIMIT ");
+        qb.push_bind(limit);
+        qb.push(" OFFSET ");
+        qb.push_bind(offset);
+
+        let rows = qb.build().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| RecordHit {
+                space_uri: r.get("space_uri"),
+                repo_did: r.get("repo_did"),
+                collection: r.get("collection"),
+                rkey: r.get("rkey"),
+                cid: r.get("cid"),
+                record: r.get("record"),
+                blob_cids: r.get("blob_cids"),
+                record_created_at: r.get("record_created_at"),
+                indexed_at: r.get("indexed_at"),
+                rank: None,
+                fts_rank: None,
+                vector_similarity: None,
+                snippet: None,
+                matched_blob_cid: None,
+                matched_chunk_index: None,
+            })
+            .collect())
+    }
+
+    async fn query_vector(
+        &self,
+        params: &QueryParams,
+        q_str: &str,
+        embedder: &Embedder,
+    ) -> Result<Vec<RecordHit>> {
+        let limit = params.limit.unwrap_or(25).clamp(1, 200);
+        let offset = params.offset.unwrap_or(0).max(0);
+        let search_blobs = params.search_blobs.unwrap_or(true);
+        let q_vec = embedder.embed_one(q_str).await?;
+        let dims = q_vec.len() as i32;
+        let vec_lit = to_pgvector_literal(&q_vec);
+
+        let sub = params
+            .substring
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_record_filters = params.space_uri.is_some()
+            || params.repo_did.is_some()
+            || params.collection.is_some()
+            || params.contains.is_some()
+            || params.since.is_some()
+            || params.until.is_some()
+            || sub.is_some();
+
+        // When no selective record-level filters are active, scan the partial HNSW index
+        // directly via a two-step CTE (`ORDER BY embedding <=> $1 LIMIT oversample` first,
+        // then `DISTINCT ON` per record). Embedding literal `{dims}` lets Postgres prove
+        // the partial HNSW predicate `WHERE embedding_dims = {dims}` at plan time.
+        let mut qb = if !has_record_filters {
+            let oversample = ((limit + offset) * 6).clamp(80, 400);
+            let mut qb = QueryBuilder::new(&format!(
+                "WITH ann AS (SELECT c.space_uri, c.repo_did, c.collection, c.rkey, c.blob_cid, c.chunk_index, c.content, \
+                 (1.0 - (c.embedding::vector({dims}) <=> "
+            ));
+            qb.push_bind(vec_lit.clone());
+            qb.push(&format!(
+                "::vector({dims})))::real AS sim \
+                 FROM atproto_chunks c \
+                 WHERE c.embedding_dims = {dims} AND c.embedding_model = "
+            ));
+            qb.push_bind(&embedder.model);
+            if !search_blobs {
+                qb.push(" AND c.blob_cid = ''");
+            }
+            qb.push(&format!(
+                " ORDER BY c.embedding::vector({dims}) <=> "
+            ));
+            qb.push_bind(vec_lit);
+            qb.push(&format!("::vector({dims}) ASC LIMIT "));
+            qb.push_bind(oversample);
+            qb.push(
+                "), best_chunks AS (SELECT DISTINCT ON (a.space_uri, a.repo_did, a.collection, a.rkey) \
+                 a.space_uri, a.repo_did, a.collection, a.rkey, a.blob_cid, a.chunk_index, a.content, a.sim \
+                 FROM ann a JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
+                 WHERE r.deleted_at IS NULL \
+                 ORDER BY a.space_uri, a.repo_did, a.collection, a.rkey, a.sim DESC) \
+                 SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, \
+                        r.record_created_at, r.indexed_at, bc.sim, NULLIF(bc.blob_cid, '') AS matched_blob_cid, \
+                        bc.chunk_index AS matched_chunk_index, LEFT(bc.content, 280) AS snippet \
+                 FROM best_chunks bc JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
+                 ORDER BY bc.sim DESC LIMIT ",
+            );
+            qb.push_bind(limit);
+            qb.push(" OFFSET ");
+            qb.push_bind(offset);
+            qb
+        } else {
+            let mut qb = QueryBuilder::new(&format!(
+                "WITH best_chunks AS (SELECT DISTINCT ON (c.space_uri, c.repo_did, c.collection, c.rkey) \
+                 c.space_uri, c.repo_did, c.collection, c.rkey, c.blob_cid, c.chunk_index, c.content, \
+                 (1.0 - (c.embedding::vector({dims}) <=> "
+            ));
+            qb.push_bind(vec_lit.clone());
+            qb.push(&format!(
+                "::vector({dims})))::real AS sim \
+                 FROM atproto_chunks c JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
+                 WHERE r.deleted_at IS NULL AND c.embedding_dims = {dims} AND c.embedding_model = "
+            ));
+            qb.push_bind(&embedder.model);
+
+            if !search_blobs {
+                qb.push(" AND c.blob_cid = ''");
+            }
+            push_record_filters(&mut qb, params);
+            if let Some(sub_str) = sub {
+                let pattern = format!("%{}%", escape_like(sub_str));
+                qb.push(" AND c.content ILIKE ");
+                qb.push_bind(pattern);
+                qb.push(" ESCAPE '\\'");
+            }
+
+            qb.push(&format!(
+                " ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, c.embedding::vector({dims}) <=> "
+            ));
+            qb.push_bind(vec_lit);
+            qb.push(&format!(
+                "::vector({dims}) ASC) \
+                 SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, \
+                        r.record_created_at, r.indexed_at, bc.sim, NULLIF(bc.blob_cid, '') AS matched_blob_cid, \
+                        bc.chunk_index AS matched_chunk_index, LEFT(bc.content, 280) AS snippet \
+                 FROM best_chunks bc JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
+                 ORDER BY bc.sim DESC LIMIT "
+            ));
+            qb.push_bind(limit);
+            qb.push(" OFFSET ");
+            qb.push_bind(offset);
+            qb
+        };
+
+        let rows = qb.build().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let sim: f32 = r.get("sim");
+                RecordHit {
+                    space_uri: r.get("space_uri"),
+                    repo_did: r.get("repo_did"),
+                    collection: r.get("collection"),
+                    rkey: r.get("rkey"),
+                    cid: r.get("cid"),
+                    record: r.get("record"),
+                    blob_cids: r.get("blob_cids"),
+                    record_created_at: r.get("record_created_at"),
+                    indexed_at: r.get("indexed_at"),
+                    rank: Some(sim),
+                    fts_rank: None,
+                    vector_similarity: Some(sim),
+                    snippet: r.get("snippet"),
+                    matched_blob_cid: r.get("matched_blob_cid"),
+                    matched_chunk_index: r.get("matched_chunk_index"),
+                }
+            })
+            .collect())
+    }
+
+    async fn query_hybrid(
+        &self,
+        params: &QueryParams,
+        q_str: &str,
+        embedder: &Embedder,
+    ) -> Result<Vec<RecordHit>> {
+        let limit = params.limit.unwrap_or(25).clamp(1, 200) as usize;
+        let offset = params.offset.unwrap_or(0).max(0) as usize;
+        let candidate_k = ((limit + offset) * 4).clamp(40, 200) as i64;
+
+        let mut fts_params = params.clone();
+        fts_params.mode = Some(SearchMode::Fts);
+        fts_params.limit = Some(candidate_k);
+        fts_params.offset = Some(0);
+
+        let mut vec_params = params.clone();
+        vec_params.mode = Some(SearchMode::Vector);
+        vec_params.limit = Some(candidate_k);
+        vec_params.offset = Some(0);
+
+        let (fts_hits, vec_hits) = tokio::try_join!(
+            self.query_fts_or_filter(&fts_params),
+            self.query_vector(&vec_params, q_str, embedder)
+        )?;
+
+        const RRF_K: f32 = 60.0;
+        // Single-token identifiers (ticket IDs like `PROJ-123`, filenames, error symbols)
+        // benefit from stronger lexical weight + direct rkey match boost over dense vector noise.
+        let looks_like_identifier = !q_str.contains(char::is_whitespace)
+            && q_str
+                .chars()
+                .any(|c| c.is_ascii_digit() || matches!(c, '-' | '_' | '/' | '.' | ':'));
+        let fts_weight: f32 = if looks_like_identifier { 2.5 } else { 1.0 };
+        let vec_weight: f32 = if looks_like_identifier { 0.6 } else { 1.0 };
+        let q_lower = q_str.to_ascii_lowercase();
+
+        type Key = (String, String, String, String);
+        let mut fused: HashMap<Key, (f32, RecordHit)> = HashMap::new();
+
+        for (idx, hit) in fts_hits.into_iter().enumerate() {
+            let mut score = fts_weight / (RRF_K + (idx as f32) + 1.0);
+            if hit.rkey.to_ascii_lowercase() == q_lower {
+                score += 0.15;
+            }
+            let key = (
+                hit.space_uri.clone(),
+                hit.repo_did.clone(),
+                hit.collection.clone(),
+                hit.rkey.clone(),
+            );
+            fused.insert(key, (score, hit));
+        }
+
+        for (idx, hit) in vec_hits.into_iter().enumerate() {
+            let mut score = vec_weight / (RRF_K + (idx as f32) + 1.0);
+            if hit.rkey.to_ascii_lowercase() == q_lower {
+                score += 0.15;
+            }
+            let key = (
+                hit.space_uri.clone(),
+                hit.repo_did.clone(),
+                hit.collection.clone(),
+                hit.rkey.clone(),
+            );
+            match fused.get_mut(&key) {
+                Some((existing_score, existing_hit)) => {
+                    *existing_score += score;
+                    existing_hit.vector_similarity = hit.vector_similarity;
+                    if existing_hit.snippet.is_none() {
+                        existing_hit.snippet = hit.snippet;
+                    }
+                }
+                None => {
+                    fused.insert(key, (score, hit));
+                }
+            }
+        }
+
+        let mut items: Vec<(f32, RecordHit)> = fused.into_values().collect();
+        items.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        Ok(items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(rrf, mut hit)| {
+                hit.rank = Some(rrf);
+                hit
+            })
+            .collect())
+    }
+
+    pub async fn aggregate_records(
+        &self,
+        params: &AggregateParams,
+    ) -> Result<Vec<AggregateBucket>> {
+        let group_path = parse_json_path(&params.group_by)?;
+        let sum_path = match &params.sum_field {
+            Some(f) if !f.trim().is_empty() => Some(parse_json_path(f)?),
+            _ => None,
+        };
+        let limit = params.limit.unwrap_or(50).clamp(1, 500);
+
+        let mut qb = QueryBuilder::new("SELECT COALESCE(r.record #>> ");
+        qb.push_bind(group_path);
+        qb.push(", '<null>') AS bucket_key, COUNT(*)::bigint AS cnt, ");
+        if let Some(sp) = sum_path {
+            qb.push("SUM(CASE WHEN (r.record #>> ");
+            qb.push_bind(sp.clone());
+            qb.push(") ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (r.record #>> ");
+            qb.push_bind(sp.clone());
+            qb.push(")::double precision ELSE NULL END) AS sum_val, ");
+            qb.push("AVG(CASE WHEN (r.record #>> ");
+            qb.push_bind(sp.clone());
+            qb.push(") ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (r.record #>> ");
+            qb.push_bind(sp);
+            qb.push(")::double precision ELSE NULL END) AS avg_val, ");
+        } else {
+            qb.push("NULL::double precision AS sum_val, NULL::double precision AS avg_val, ");
+        }
+        qb.push("MIN(r.record_created_at) AS earliest, MAX(r.record_created_at) AS latest FROM atproto_records r WHERE r.deleted_at IS NULL");
+
+        if let Some(space) = params.space_uri.as_deref() {
+            qb.push(" AND r.space_uri = ");
+            qb.push_bind(space);
+        }
+        if let Some(col) = params.collection.as_deref() {
+            qb.push(" AND r.collection = ");
+            qb.push_bind(col);
+        }
+        if let Some(contains) = &params.contains {
+            qb.push(" AND r.record @> ");
+            qb.push_bind(contains);
+        }
+        if let Some(since) = params.since {
+            qb.push(" AND r.record_created_at >= ");
+            qb.push_bind(since);
+        }
+        if let Some(until) = params.until {
+            qb.push(" AND r.record_created_at <= ");
+            qb.push_bind(until);
+        }
+        if let Some(q_str) = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND EXISTS (SELECT 1 FROM atproto_chunks c WHERE c.space_uri = r.space_uri AND c.repo_did = r.repo_did AND c.collection = r.collection AND c.rkey = r.rkey AND c.search_vec @@ websearch_to_tsquery('english', ");
+            qb.push_bind(q_str);
+            qb.push("))");
+        }
+
+        qb.push(" GROUP BY bucket_key ORDER BY cnt DESC, bucket_key ASC LIMIT ");
+        qb.push_bind(limit);
+
+        let rows = qb.build().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AggregateBucket {
+                key: r.get("bucket_key"),
+                count: r.get("cnt"),
+                sum_value: r.get("sum_val"),
+                avg_value: r.get("avg_val"),
+                earliest: r.get("earliest"),
+                latest: r.get("latest"),
+            })
+            .collect())
+    }
+
+    pub async fn get_record(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<RecordDetail>> {
+        let row = sqlx::query(
+            r#"
+            SELECT space_uri, repo_did, collection, rkey, cid, record, blob_cids, record_created_at
+            FROM atproto_records
+            WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4 AND deleted_at IS NULL
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let blob_cids: Vec<String> = r.get("blob_cids");
+        let blobs = if blob_cids.is_empty() {
+            Vec::new()
+        } else {
+            let b_rows = sqlx::query(
+                r#"
+                SELECT cid, mime_type, size_bytes, char_count, text_content
+                FROM atproto_blobs
+                WHERE space_uri = $1 AND repo_did = $2 AND cid = ANY($3)
+                "#,
+            )
+            .bind(space_uri)
+            .bind(repo_did)
+            .bind(&blob_cids)
+            .fetch_all(&self.pool)
+            .await?;
+
+            b_rows
+                .into_iter()
+                .map(|b| BlobDetail {
+                    cid: b.get("cid"),
+                    mime_type: b.get("mime_type"),
+                    size_bytes: b.get("size_bytes"),
+                    char_count: b.get("char_count"),
+                    text_content: b.get("text_content"),
+                })
+                .collect()
+        };
+
+        Ok(Some(RecordDetail {
+            space_uri: r.get("space_uri"),
+            repo_did: r.get("repo_did"),
+            collection: r.get("collection"),
+            rkey: r.get("rkey"),
+            cid: r.get("cid"),
+            record: r.get("record"),
+            record_created_at: r.get("record_created_at"),
+            blobs,
+        }))
+    }
+
+    /// Executes an arbitrary read-only SQL query inside a `READ ONLY` transaction
+    /// with a 5-second timeout and row cap. Ideal for cross-collection joins & agent analytics.
+    pub async fn read_only_sql(&self, sql: &str, max_rows: usize) -> Result<Value> {
+        let trimmed = validate_read_only_sql(sql)?;
+        let max_rows = max_rows.clamp(1, 500);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout = '5000ms'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL lock_timeout = '2000ms'")
+            .execute(&mut *tx)
+            .await?;
+
+        let wrapped = format!(
+            "SELECT to_jsonb(t) AS row_json FROM ({trimmed}) t LIMIT {max_rows}"
+        );
+        let rows = sqlx::query(&wrapped)
+            .fetch_all(&mut *tx)
+            .await
+            .context("Read-only SQL query failed")?;
+        tx.rollback().await?;
+
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let col = r.column(0);
+                if col.type_info().name() == "JSONB" {
+                    r.get::<Value, _>(0)
+                } else {
+                    Value::Null
+                }
+            })
+            .collect();
+
+        Ok(json!({
+            "rowCount": items.len(),
+            "rows": items,
+        }))
+    }
+
+    pub async fn status(&self) -> Result<Value> {
+        let total_records: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM atproto_records WHERE deleted_at IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let total_blobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM atproto_blobs")
+            .fetch_one(&self.pool)
+            .await?;
+        let total_blob_chars: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(char_count), 0)::bigint FROM atproto_blobs")
+                .fetch_one(&self.pool)
+                .await?;
+        let total_chunks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM atproto_chunks")
+            .fetch_one(&self.pool)
+            .await?;
+        let embedded_chunks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM atproto_chunks WHERE embedding IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await?;
+        let embed_models: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT embedding_model FROM atproto_chunks WHERE embedding_model IS NOT NULL ORDER BY 1",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let collections = self.list_collections().await?;
+        let cursors_rows = sqlx::query(
+            "SELECT space_uri, repo_did, last_rev, records_synced, updated_at FROM sync_cursors ORDER BY updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let cursors: Vec<Value> = cursors_rows
+            .into_iter()
+            .map(|r| {
+                let mut m = Map::new();
+                m.insert("space_uri".into(), json!(r.get::<String, _>("space_uri")));
+                m.insert("repo_did".into(), json!(r.get::<String, _>("repo_did")));
+                m.insert("last_rev".into(), json!(r.get::<Option<String>, _>("last_rev")));
+                m.insert("records_synced".into(), json!(r.get::<i64, _>("records_synced")));
+                m.insert("updated_at".into(), json!(r.get::<DateTime<Utc>, _>("updated_at")));
+                Value::Object(m)
+            })
+            .collect();
+
+        Ok(json!({
+            "activeRecords": total_records,
+            "indexedBlobs": total_blobs,
+            "indexedBlobChars": total_blob_chars,
+            "totalChunks": total_chunks,
+            "embeddedChunks": embedded_chunks,
+            "embeddingModels": embed_models,
+            "collections": collections,
+            "syncCursors": cursors,
+        }))
+    }
+}
+
+fn push_record_filters<'a>(qb: &mut QueryBuilder<'a, sqlx::Postgres>, params: &'a QueryParams) {
+    if let Some(space) = params.space_uri.as_deref() {
+        qb.push(" AND r.space_uri = ");
+        qb.push_bind(space);
+    }
+    if let Some(did) = params.repo_did.as_deref() {
+        qb.push(" AND r.repo_did = ");
+        qb.push_bind(did);
+    }
+    if let Some(col) = params.collection.as_deref() {
+        qb.push(" AND r.collection = ");
+        qb.push_bind(col);
+    }
+    if let Some(contains) = &params.contains {
+        qb.push(" AND r.record @> ");
+        qb.push_bind(contains);
+    }
+    if let Some(since) = params.since {
+        qb.push(" AND r.record_created_at >= ");
+        qb.push_bind(since);
+    }
+    if let Some(until) = params.until {
+        qb.push(" AND r.record_created_at <= ");
+        qb.push_bind(until);
+    }
+}
+
+fn parse_json_path(path: &str) -> Result<Vec<String>> {
+    let parts: Vec<String> = path
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if parts.is_empty() {
+        bail!("JSON field path cannot be empty");
+    }
+    for p in &parts {
+        if !p
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+        {
+            bail!("Invalid JSON field segment: {p}");
+        }
+    }
+    Ok(parts)
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(m) if m.get("$type").and_then(Value::as_str) == Some("blob") => "blob",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Validates that an ad-hoc read-only SQL query is a single `SELECT` / `WITH`
+/// expression that cannot escape the `FROM (<sql>) t LIMIT <n>` wrapper via
+/// unbalanced parentheses, comments, dollar-quoting, or multiple statements.
+pub fn validate_read_only_sql(sql: &str) -> Result<String> {
+    let trimmed = sql.trim();
+    let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    if trimmed.is_empty() {
+        bail!("Empty SQL query");
+    }
+
+    let first_word: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    let after_first = trimmed[first_word.len()..].chars().next();
+    let valid_start = matches!(first_word.to_ascii_uppercase().as_str(), "SELECT" | "WITH")
+        && matches!(after_first, Some(c) if c.is_whitespace() || c == '(');
+    if !valid_start {
+        bail!("Only SELECT or WITH ... SELECT queries are allowed");
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut escape_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+
+        if in_single {
+            if escape_single && c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == '\'' {
+                if next == Some('\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+                escape_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if c == '"' {
+                if next == Some('"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '\'' => {
+                let prev = i.checked_sub(1).map(|idx| chars[idx]);
+                let prev2 = i.checked_sub(2).map(|idx| chars[idx]);
+                escape_single = matches!(prev, Some('e' | 'E'))
+                    && !prev2.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+                in_single = true;
+            }
+            '"' => {
+                in_double = true;
+            }
+            ';' => bail!("Multiple SQL statements are not allowed"),
+            '-' if next == Some('-') => bail!("SQL line comments (--) are not allowed"),
+            '/' if next == Some('*') => bail!("SQL block comments (/* */) are not allowed"),
+            '*' if next == Some('/') => bail!("SQL block comments (/* */) are not allowed"),
+            '$' => bail!("Dollar-quoted strings and positional parameters are not allowed"),
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    bail!("Unbalanced closing parenthesis in SQL query");
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if in_single || in_double {
+        bail!("Unterminated quoted literal in SQL query");
+    }
+    if depth != 0 {
+        bail!("Unbalanced parentheses in SQL query");
+    }
+
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_valid_select_and_cte_queries() {
+        assert!(validate_read_only_sql(
+            "SELECT collection, count(*) FROM atproto_records WHERE record->>'note' != 'a;b)c' GROUP BY 1;"
+        )
+        .is_ok());
+        assert!(validate_read_only_sql(
+            "WITH recent AS (SELECT * FROM atproto_records WHERE deleted_at IS NULL) SELECT count(*) FROM recent"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn blocks_wrapper_escape_and_non_select_sql() {
+        assert!(validate_read_only_sql("SELECT * FROM atproto_records) t --").is_err());
+        assert!(validate_read_only_sql("SELECT 1) t UNION ALL SELECT 2 FROM (SELECT 1").is_err());
+        assert!(validate_read_only_sql("SELECT 1; DROP TABLE atproto_records").is_err());
+        assert!(validate_read_only_sql("SELECT /* comment */ 1").is_err());
+        assert!(validate_read_only_sql("SELECT $$escaped$$").is_err());
+        assert!(validate_read_only_sql("DELETE FROM atproto_records").is_err());
+        assert!(validate_read_only_sql("UPDATE atproto_records SET cid = 'x'").is_err());
+    }
+}

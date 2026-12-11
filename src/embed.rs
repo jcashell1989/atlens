@@ -1,0 +1,143 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+
+const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 6;
+const DEFAULT_BATCH_TIMEOUT_SECS: u64 = 120;
+
+#[derive(Debug, Clone)]
+pub struct Embedder {
+    http: Client,
+    endpoint: String,
+    pub model: String,
+    api_key: Option<String>,
+    query_timeout: Duration,
+}
+
+#[derive(Serialize)]
+struct EmbedRequest<'a> {
+    model: &'a str,
+    input: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct EmbedResponse {
+    data: Vec<EmbedItem>,
+}
+
+#[derive(Deserialize)]
+struct EmbedItem {
+    index: usize,
+    embedding: Vec<f32>,
+}
+
+impl Embedder {
+    pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> Result<Self> {
+        let base = base_url.trim_end_matches('/');
+        let endpoint = if base.ends_with("/embeddings") {
+            base.to_string()
+        } else {
+            format!("{base}/embeddings")
+        };
+        let http = Client::builder()
+            .user_agent(concat!("atlens/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .context("Failed to build embedder HTTP client")?;
+        let query_timeout_secs = std::env::var("EMBED_QUERY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS);
+        Ok(Self {
+            http,
+            endpoint,
+            model: model.to_string(),
+            api_key,
+            query_timeout: Duration::from_secs(query_timeout_secs),
+        })
+    }
+
+    pub async fn embed_batch_with_timeout(
+        &self,
+        inputs: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<Vec<f32>>> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut req = self
+            .http
+            .post(&self.endpoint)
+            .timeout(timeout)
+            .json(&EmbedRequest {
+                model: &self.model,
+                input: inputs,
+            });
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("Embedding request failed to {}", self.endpoint))?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            bail!("Embedding API error ({status}): {text}");
+        }
+        let mut parsed: EmbedResponse =
+            serde_json::from_str(&text).context("Failed to parse OpenAI embeddings response")?;
+        parsed.data.sort_by_key(|d| d.index);
+        if parsed.data.len() != inputs.len() {
+            bail!(
+                "Embedding API returned {} vectors for {} inputs",
+                parsed.data.len(),
+                inputs.len()
+            );
+        }
+        let mut vectors = Vec::with_capacity(parsed.data.len());
+        for item in parsed.data {
+            if item.embedding.is_empty() || item.embedding.len() > 16_000 {
+                bail!(
+                    "Embedding API returned invalid vector dimensionality: {}",
+                    item.embedding.len()
+                );
+            }
+            if !item.embedding.iter().all(|v| v.is_finite()) {
+                bail!("Embedding API returned non-finite float value");
+            }
+            vectors.push(item.embedding);
+        }
+        Ok(vectors)
+    }
+
+    pub async fn embed_batch(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed_batch_with_timeout(inputs, Duration::from_secs(DEFAULT_BATCH_TIMEOUT_SECS))
+            .await
+    }
+
+    pub async fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
+        let mut vecs = self
+            .embed_batch_with_timeout(&[text.to_string()], self.query_timeout)
+            .await?;
+        vecs.pop()
+            .ok_or_else(|| anyhow::anyhow!("Empty embedding response"))
+    }
+}
+
+/// Format a float slice as a pgvector text literal (`[0.123,-0.456,...]`).
+pub fn to_pgvector_literal(vec: &[f32]) -> String {
+    let mut s = String::with_capacity(vec.len() * 10 + 2);
+    s.push('[');
+    for (i, v) in vec.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("{v:.6}"));
+    }
+    s.push(']');
+    s
+}

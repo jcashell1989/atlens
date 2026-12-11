@@ -1,0 +1,17 @@
+when:
+  - event: ["push", "pull_request"]
+    branch: ["main"]
+
+engine: "nixery"
+
+dependencies:
+  nixpkgs:
+    - rustc
+    - cargo
+    - gcc
+    - pkg-config
+
+steps:
+  - name: "Check and test"
+    command: |
+      cargo test --locked --verbose
