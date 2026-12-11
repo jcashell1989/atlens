@@ -88,6 +88,9 @@ enum Commands {
         /// Semicolon-separated Argon2id PHC tokens: `name:scope:$argon2id$...` (scope: read | sql)
         #[arg(long, env = "ATLENS_API_TOKENS")]
         api_tokens: Option<String>,
+        /// Path to a file containing Argon2id PHC token entries (`name:scope:$argon2id$...`), avoiding `.env` `$`-interpolation
+        #[arg(long, env = "ATLENS_API_TOKENS_FILE")]
+        api_tokens_file: Option<String>,
         /// Single plaintext dev token (hashed with Argon2id in memory; prefer ATLENS_API_TOKENS in production)
         #[arg(long, env = "ATLENS_API_TOKEN")]
         api_token: Option<String>,
@@ -298,6 +301,7 @@ async fn main() -> Result<()> {
             bind,
             disable_sql,
             api_tokens,
+            api_tokens_file,
             api_token,
             allow_unauthenticated,
             cors_origin,
@@ -315,6 +319,11 @@ async fn main() -> Result<()> {
                 Some(spec) if !spec.trim().is_empty() => http::HashedToken::parse_list(&spec)?,
                 _ => Vec::new(),
             };
+            if let Some(path) = api_tokens_file.filter(|s| !s.trim().is_empty()) {
+                let file_spec = std::fs::read_to_string(&path)
+                    .with_context(|| format!("Failed to read API tokens file '{path}'"))?;
+                tokens.extend(http::HashedToken::parse_list(&file_spec)?);
+            }
             if let Some(plain) = api_token.filter(|s| !s.trim().is_empty()) {
                 tokens.push(http::HashedToken::from_plaintext(
                     "default",

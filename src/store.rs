@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -11,9 +11,26 @@ use crate::extract::{chunk_text, extract_blob_refs, extract_created_at, extract_
 const CHUNK_TARGET_CHARS: usize = 1500;
 const CHUNK_OVERLAP_CHARS: usize = 200;
 
+/// Marker error for client-side validation / query errors that are safe to surface as HTTP 400.
+#[derive(Debug)]
+pub struct InputError(pub String);
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InputError {}
+
+fn input_bail<T>(msg: impl Into<String>) -> Result<T> {
+    Err(anyhow::Error::new(InputError(msg.into())))
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    has_sandbox_role: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,8 +184,17 @@ impl Store {
             .connect(database_url)
             .await
             .context("Failed to connect to PostgreSQL")?;
-        let store = Self { pool };
+        let mut store = Self {
+            pool,
+            has_sandbox_role: false,
+        };
         store.migrate().await?;
+        store.has_sandbox_role = store.probe_sandbox_role().await;
+        if !store.has_sandbox_role {
+            tracing::warn!(
+                "PostgreSQL role `atlens_sql_sandbox` is unavailable; read-only SQL will rely on transaction + AST sandboxing without role drop"
+            );
+        }
         Ok(store)
     }
 
@@ -178,6 +204,18 @@ impl Store {
             .await
             .context("Failed to run Postgres migrations")?;
         Ok(())
+    }
+
+    async fn probe_sandbox_role(&self) -> bool {
+        let Ok(mut tx) = self.pool.begin().await else {
+            return false;
+        };
+        let ok = sqlx::query("SET LOCAL ROLE atlens_sql_sandbox")
+            .execute(&mut *tx)
+            .await
+            .is_ok();
+        let _ = tx.rollback().await;
+        ok
     }
 
     pub async fn upsert_record(
@@ -735,9 +773,11 @@ impl Store {
 
         match (mode, q) {
             (SearchMode::Vector, Some(q_str)) => {
-                let emb = embedder.ok_or_else(|| {
-                    anyhow!("Vector search requires --embed-url / EMBED_URL to be configured")
-                })?;
+                let Some(emb) = embedder else {
+                    return input_bail(
+                        "Vector search requires --embed-url / EMBED_URL to be configured",
+                    );
+                };
                 self.query_vector(params, q_str, emb).await
             }
             (SearchMode::Hybrid, Some(q_str)) => match embedder {
@@ -1273,7 +1313,8 @@ impl Store {
     }
 
     /// Executes an arbitrary read-only SQL query inside a `READ ONLY` transaction
-    /// with a 5-second timeout and row cap. Ideal for cross-collection joins & agent analytics.
+    /// under the least-privilege `atlens_sql_sandbox` role (when available) with a
+    /// 5-second timeout and row cap. Ideal for cross-collection joins & agent analytics.
     pub async fn read_only_sql(&self, sql: &str, max_rows: usize) -> Result<Value> {
         let trimmed = validate_read_only_sql(sql)?;
         let max_rows = max_rows.clamp(1, 500);
@@ -1287,15 +1328,33 @@ impl Store {
         sqlx::query("SET LOCAL lock_timeout = '2000ms'")
             .execute(&mut *tx)
             .await?;
+        sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '5000ms'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL search_path = pg_catalog, public")
+            .execute(&mut *tx)
+            .await?;
+        if self.has_sandbox_role {
+            sqlx::query("SET LOCAL ROLE atlens_sql_sandbox")
+                .execute(&mut *tx)
+                .await?;
+        }
 
         let wrapped = format!(
             "SELECT to_jsonb(t) AS row_json FROM ({trimmed}) t LIMIT {max_rows}"
         );
-        let rows = sqlx::query(&wrapped)
-            .fetch_all(&mut *tx)
-            .await
-            .context("Read-only SQL query failed")?;
-        tx.rollback().await?;
+        let query_res = sqlx::query(&wrapped).fetch_all(&mut *tx).await;
+        let _ = tx.rollback().await;
+
+        let rows = match query_res {
+            Ok(rows) => rows,
+            Err(sqlx::Error::Database(db_err)) => {
+                return input_bail(format!("Read-only SQL query error: {}", db_err.message()));
+            }
+            Err(other) => {
+                return Err(anyhow::Error::new(other).context("Read-only SQL query failed"));
+            }
+        };
 
         let items: Vec<Value> = rows
             .into_iter()
@@ -1407,14 +1466,14 @@ fn parse_json_path(path: &str) -> Result<Vec<String>> {
         .map(ToString::to_string)
         .collect();
     if parts.is_empty() {
-        bail!("JSON field path cannot be empty");
+        return input_bail("JSON field path cannot be empty");
     }
     for p in &parts {
         if !p
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
         {
-            bail!("Invalid JSON field segment: {p}");
+            return input_bail(format!("Invalid JSON field segment: {p}"));
         }
     }
     Ok(parts)
@@ -1438,14 +1497,121 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
+fn check_sql_identifier(ident_lower: &str, is_quoted: bool) -> Result<()> {
+    // Dangerous session-config, filesystem, sleep/lock DoS, process-signal, large-object, and SSRF functions
+    let blocked_fn = matches!(
+        ident_lower,
+        "set_config"
+            | "current_setting"
+            | "pg_sleep"
+            | "pg_sleep_for"
+            | "pg_sleep_until"
+            | "pg_stat_file"
+            | "pg_current_logfile"
+            | "pg_terminate_backend"
+            | "pg_cancel_backend"
+            | "pg_reload_conf"
+            | "pg_rotate_logfile"
+            | "pg_promote"
+            | "pg_log_backend_memory_contexts"
+            | "pg_import_system_collations"
+            | "pg_export_snapshot"
+            | "lo_import"
+            | "lo_export"
+            | "lo_get"
+            | "lo_put"
+            | "lo_from_bytea"
+            | "lo_unlink"
+            | "lo_create"
+            | "lo_creat"
+            | "lo_open"
+    ) || ident_lower.starts_with("pg_read_")
+        || ident_lower.starts_with("pg_ls_")
+        || ident_lower.starts_with("pg_advisory_")
+        || ident_lower.starts_with("pg_try_advisory_")
+        || ident_lower.starts_with("dblink");
+
+    if blocked_fn {
+        return input_bail(format!(
+            "Function '{ident_lower}' is not permitted in read-only SQL sandbox"
+        ));
+    }
+
+    // Sensitive PostgreSQL credential, session, host-config, and internal migration relations
+    let blocked_relation = matches!(
+        ident_lower,
+        "pg_authid"
+            | "pg_shadow"
+            | "pg_roles"
+            | "pg_user"
+            | "pg_group"
+            | "pg_auth_members"
+            | "pg_stat_activity"
+            | "pg_stat_ssl"
+            | "pg_stat_gssapi"
+            | "pg_stat_wal_receiver"
+            | "pg_stat_replication"
+            | "pg_settings"
+            | "pg_file_settings"
+            | "pg_hba_file_rules"
+            | "pg_ident_file_mappings"
+            | "pg_shmem_allocations"
+            | "pg_largeobject"
+            | "pg_largeobject_metadata"
+            | "_sqlx_migrations"
+    );
+
+    if blocked_relation {
+        return input_bail(format!(
+            "System relation '{ident_lower}' is not permitted in read-only SQL sandbox"
+        ));
+    }
+
+    // Reject data-modifying / administrative keywords (e.g. inside `WITH d AS (DELETE ...)` CTEs)
+    if !is_quoted
+        && matches!(
+            ident_lower,
+            "insert"
+                | "update"
+                | "delete"
+                | "truncate"
+                | "drop"
+                | "alter"
+                | "create"
+                | "grant"
+                | "revoke"
+                | "copy"
+                | "vacuum"
+                | "call"
+                | "execute"
+                | "prepare"
+                | "deallocate"
+                | "discard"
+                | "reassign"
+                | "listen"
+                | "notify"
+                | "unlisten"
+                | "reindex"
+                | "cluster"
+        )
+    {
+        return input_bail(format!(
+            "SQL keyword '{ident_lower}' is not allowed in read-only queries"
+        ));
+    }
+
+    Ok(())
+}
+
 /// Validates that an ad-hoc read-only SQL query is a single `SELECT` / `WITH`
 /// expression that cannot escape the `FROM (<sql>) t LIMIT <n>` wrapper via
-/// unbalanced parentheses, comments, dollar-quoting, or multiple statements.
+/// unbalanced parentheses, comments, dollar-quoting, Unicode escapes, multiple
+/// statements, or dangerous PostgreSQL admin/session/filesystem functions.
 pub fn validate_read_only_sql(sql: &str) -> Result<String> {
     let trimmed = sql.trim();
     let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
     if trimmed.is_empty() {
-        bail!("Empty SQL query");
+        return input_bail("Empty SQL query");
     }
 
     let first_word: String = trimmed
@@ -1456,7 +1622,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
     let valid_start = matches!(first_word.to_ascii_uppercase().as_str(), "SELECT" | "WITH")
         && matches!(after_first, Some(c) if c.is_whitespace() || c == '(');
     if !valid_start {
-        bail!("Only SELECT or WITH ... SELECT queries are allowed");
+        return input_bail("Only SELECT or WITH ... SELECT queries are allowed");
     }
 
     let chars: Vec<char> = trimmed.chars().collect();
@@ -1465,6 +1631,7 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
     let mut in_single = false;
     let mut escape_single = false;
     let mut in_double = false;
+    let mut quoted_ident = String::new();
 
     while i < chars.len() {
         let c = chars[i];
@@ -1490,12 +1657,40 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
         if in_double {
             if c == '"' {
                 if next == Some('"') {
+                    quoted_ident.push('"');
                     i += 2;
                     continue;
                 }
                 in_double = false;
+                check_sql_identifier(&quoted_ident.to_ascii_lowercase(), true)?;
+                quoted_ident.clear();
+            } else {
+                quoted_ident.push(c);
             }
             i += 1;
+            continue;
+        }
+
+        // Block PostgreSQL Unicode-escaped literals & identifiers (`U&'...'`, `U&"..."`)
+        if matches!(c, 'u' | 'U')
+            && next == Some('&')
+            && matches!(chars.get(i + 2).copied(), Some('\'' | '"'))
+        {
+            return input_bail(
+                "Unicode-escaped SQL literals and identifiers (U&'...' / U&\"...\") are not allowed",
+            );
+        }
+
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i]
+                .iter()
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            check_sql_identifier(&ident, false)?;
             continue;
         }
 
@@ -1509,16 +1704,27 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
             }
             '"' => {
                 in_double = true;
+                quoted_ident.clear();
             }
-            ';' => bail!("Multiple SQL statements are not allowed"),
-            '-' if next == Some('-') => bail!("SQL line comments (--) are not allowed"),
-            '/' if next == Some('*') => bail!("SQL block comments (/* */) are not allowed"),
-            '*' if next == Some('/') => bail!("SQL block comments (/* */) are not allowed"),
-            '$' => bail!("Dollar-quoted strings and positional parameters are not allowed"),
+            ';' => return input_bail("Multiple SQL statements are not allowed"),
+            '-' if next == Some('-') => {
+                return input_bail("SQL line comments (--) are not allowed");
+            }
+            '/' if next == Some('*') => {
+                return input_bail("SQL block comments (/* */) are not allowed");
+            }
+            '*' if next == Some('/') => {
+                return input_bail("SQL block comments (/* */) are not allowed");
+            }
+            '$' => {
+                return input_bail(
+                    "Dollar-quoted strings and positional parameters are not allowed",
+                );
+            }
             '(' => depth += 1,
             ')' => {
                 if depth == 0 {
-                    bail!("Unbalanced closing parenthesis in SQL query");
+                    return input_bail("Unbalanced closing parenthesis in SQL query");
                 }
                 depth -= 1;
             }
@@ -1528,10 +1734,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
     }
 
     if in_single || in_double {
-        bail!("Unterminated quoted literal in SQL query");
+        return input_bail("Unterminated quoted literal in SQL query");
     }
     if depth != 0 {
-        bail!("Unbalanced parentheses in SQL query");
+        return input_bail("Unbalanced parentheses in SQL query");
     }
 
     Ok(trimmed.to_string())
@@ -1544,11 +1750,15 @@ mod tests {
     #[test]
     fn allows_valid_select_and_cte_queries() {
         assert!(validate_read_only_sql(
-            "SELECT collection, count(*) FROM atproto_records WHERE record->>'note' != 'a;b)c' GROUP BY 1;"
+            "SELECT collection, count(*) FROM atproto_records WHERE record->>'note' != 'a;b)c set_config pg_read_file' GROUP BY 1;"
         )
         .is_ok());
         assert!(validate_read_only_sql(
             "WITH recent AS (SELECT * FROM atproto_records WHERE deleted_at IS NULL) SELECT count(*) FROM recent"
+        )
+        .is_ok());
+        assert!(validate_read_only_sql(
+            "SELECT c.collection, r.rkey FROM atproto_chunks c JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) WHERE c.content ILIKE E'%foo\\\\bar%'"
         )
         .is_ok());
     }
@@ -1562,5 +1772,39 @@ mod tests {
         assert!(validate_read_only_sql("SELECT $$escaped$$").is_err());
         assert!(validate_read_only_sql("DELETE FROM atproto_records").is_err());
         assert!(validate_read_only_sql("UPDATE atproto_records SET cid = 'x'").is_err());
+        assert!(
+            validate_read_only_sql(
+                "WITH d AS (DELETE FROM atproto_records RETURNING *) SELECT * FROM d"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn blocks_timeout_escape_filesystem_sleep_locks_and_sensitive_catalogs() {
+        assert!(
+            validate_read_only_sql("SELECT set_config('statement_timeout', '0', false)").is_err()
+        );
+        assert!(
+            validate_read_only_sql("SELECT pg_catalog.\"set_config\"('statement_timeout', '0', true)")
+                .is_err()
+        );
+        assert!(
+            validate_read_only_sql(
+                r#"SELECT U&"\0073\0065\0074\005f\0063\006f\006e\0066\0069\0067"('statement_timeout', '0', false)"#
+            )
+            .is_err()
+        );
+        assert!(validate_read_only_sql("SELECT pg_read_file('/etc/passwd')").is_err());
+        assert!(validate_read_only_sql("SELECT pg_ls_dir('/var/lib/postgresql/data')").is_err());
+        assert!(validate_read_only_sql("SELECT pg_sleep(30)").is_err());
+        assert!(validate_read_only_sql("SELECT pg_advisory_lock(1)").is_err());
+        assert!(validate_read_only_sql("SELECT pg_terminate_backend(123)").is_err());
+        assert!(validate_read_only_sql("SELECT dblink_connect('host=127.0.0.1')").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_authid").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_shadow").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_settings").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_stat_activity").is_err());
+        assert!(validate_read_only_sql("SELECT current_setting('data_directory')").is_err());
     }
 }

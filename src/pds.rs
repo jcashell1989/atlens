@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,13 +12,31 @@ use url::Url;
 
 const PROACTIVE_REFRESH_AGE: Duration = Duration::from_secs(45 * 60);
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct PdsAuthState {
     access_jwt: Option<String>,
     refresh_jwt: Option<String>,
     obtained_at: Option<Instant>,
     identifier: Option<String>,
     password: Option<String>,
+}
+
+impl fmt::Debug for PdsAuthState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PdsAuthState")
+            .field(
+                "access_jwt",
+                &self.access_jwt.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_jwt",
+                &self.refresh_jwt.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("obtained_at", &self.obtained_at)
+            .field("identifier", &self.identifier)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

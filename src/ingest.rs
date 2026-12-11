@@ -270,6 +270,40 @@ pub fn basic_redact(input: &str) -> String {
     redact_text_lines(input)
 }
 
+fn is_sensitive_json_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "password"
+            | "passwd"
+            | "pds_account_password"
+            | "postgres_password"
+            | "accessjwt"
+            | "access_jwt"
+            | "refreshjwt"
+            | "refresh_jwt"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "client_secret"
+            | "api_key"
+            | "apikey"
+            | "embed_api_key"
+            | "openai_api_key"
+            | "anthropic_api_key"
+            | "atlens_api_token"
+            | "atlens_api_tokens"
+            | "x-api-key"
+            | "x-auth-token"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "private_key"
+            | "secret_key"
+            | "aws_secret_access_key"
+    )
+}
+
 fn redact_json_value(val: &mut Value) {
     match val {
         Value::String(s) => {
@@ -281,12 +315,54 @@ fn redact_json_value(val: &mut Value) {
             }
         }
         Value::Object(map) => {
-            for v in map.values_mut() {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_json_key(k)
+                    && let Value::String(s) = v
+                {
+                    if !s.trim().is_empty() && !s.contains("[REDACTED") {
+                        *s = "[REDACTED CREDENTIAL]".to_string();
+                    }
+                    continue;
+                }
                 redact_json_value(v);
             }
         }
         _ => {}
     }
+}
+
+fn is_base64url_segment(s: &str, min_len: usize) -> bool {
+    s.len() >= min_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Detects standard 3-part signed JWTs (`eyJ<header>.eyJ<payload>.<sig>`), such as
+/// ATProto `accessJwt` / `refreshJwt` and OAuth bearer tokens.
+fn contains_jwt(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(pos) = rest.find("eyJ") {
+        let candidate_start = &rest[pos..];
+        let token_end = candidate_start
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .unwrap_or(candidate_start.len());
+        let token = &candidate_start[..token_end];
+        let mut parts = token.split('.');
+        if let (Some(h), Some(p), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && h.starts_with("eyJ")
+            && p.starts_with("eyJ")
+            && is_base64url_segment(h, 8)
+            && is_base64url_segment(p, 8)
+            && is_base64url_segment(sig, 8)
+        {
+            return true;
+        }
+        rest = &candidate_start[3..];
+    }
+    false
 }
 
 fn looks_like_secret_line(line: &str) -> bool {
@@ -296,13 +372,17 @@ fn looks_like_secret_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     let lower_patterns = [
         "authorization: bearer ",
+        "proxy-authorization:",
         "x-api-key:",
+        "x-auth-token:",
         "atlens_",
         "sk-ant-",
         "sk-proj-",
         "sk-live-",
         "sk-test-",
         "sk-svcacct-",
+        "rk_live_",
+        "rk_test_",
         "ghp_",
         "gho_",
         "ghs_",
@@ -314,25 +394,61 @@ fn looks_like_secret_line(line: &str) -> bool {
         "xoxp-",
         "xoxa-",
         "xoxs-",
+        "age-secret-key-1",
         "aws_secret_access_key",
+        "pds_account_password=",
+        "openai_api_key=",
+        "anthropic_api_key=",
+        "embed_api_key=",
     ];
     if lower_patterns.iter().any(|p| lower.contains(p)) {
         return true;
     }
-    // Case-sensitive cloud provider key prefixes
-    if contains_prefixed_token(line, "AKIA", 16, |c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        || contains_prefixed_token(line, "AIza", 20, |c| {
+    if line.contains('=')
+        && (lower.contains("set-cookie:")
+            || lower.trim_start().starts_with("cookie:")
+            || lower.contains("\"cookie:")
+            || lower.contains("'cookie:"))
+    {
+        return true;
+    }
+    if contains_jwt(line) {
+        return true;
+    }
+    // Case-sensitive cloud / package-registry key prefixes
+    if contains_prefixed_token(
+        line,
+        "AKIA",
+        16,
+        |c| c.is_ascii_uppercase() || c.is_ascii_digit(),
+    ) || contains_prefixed_token(line, "AIza", 20, |c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+    }) || contains_prefixed_token(line, "hf_", 24, |c| c.is_ascii_alphabetic())
+        || contains_prefixed_token(line, "npm_", 24, |c| c.is_ascii_alphanumeric())
+        || contains_prefixed_token(line, "pypi-", 32, |c| {
             c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
         })
     {
         return true;
     }
-    // Connection URLs with embedded passwords (e.g. postgres://user:pass@host)
-    for scheme in ["postgres://", "postgresql://", "mysql://", "redis://", "amqp://"] {
+    // Connection URLs with embedded passwords (e.g. postgres://user:pass@host, https://user:token@host)
+    for scheme in [
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "redis://",
+        "rediss://",
+        "amqp://",
+        "amqps://",
+        "mongodb://",
+        "mongodb+srv://",
+        "http://",
+        "https://",
+    ] {
         if let Some(idx) = lower.find(scheme) {
             let after = &lower[idx + scheme.len()..];
             let authority = after
-                .split(['/', '?', '#', ' ', '"', '\'', '\t'])
+                .split(['/', '?', '#', ' ', '"', '\'', '\t', ')', ']', '>'])
                 .next()
                 .unwrap_or("");
             if let Some(at_pos) = authority.find('@')
@@ -435,5 +551,55 @@ mod tests {
         assert!(!out.contains("xoxb-123456"));
         assert!(!out.contains("b3BlbnNzaC1rZXktdjE"));
         assert!(out.contains("[REDACTED PRIVATE KEY BLOCK]"));
+    }
+
+    #[test]
+    fn redacts_structured_json_credential_keys_jwts_cookies_and_url_passwords() {
+        let raw_json = serde_json::json!({
+            "handle": "alice.example.com",
+            "input_tokens": 1024,
+            "max_tokens": 4096,
+            "accessJwt": "plain-custom-session-token",
+            "refreshJwt": "plain-refresh-token",
+            "headers": {
+                "authorization": "my-opaque-token",
+                "cookie": "session_id=abc123xyz"
+            },
+            "password": "xxxx-xxxx-xxxx-xxxx"
+        })
+        .to_string();
+        let redacted_json = basic_redact(&raw_json);
+        assert!(redacted_json.contains("alice.example.com"));
+        assert!(redacted_json.contains("1024"));
+        assert!(!redacted_json.contains("plain-custom-session-token"));
+        assert!(!redacted_json.contains("plain-refresh-token"));
+        assert!(!redacted_json.contains("my-opaque-token"));
+        assert!(!redacted_json.contains("abc123xyz"));
+        assert!(!redacted_json.contains("xxxx-xxxx-xxxx-xxxx"));
+
+        let text = [
+            "safe repo url: https://julian.levhicks.com@tangled.org/atlens",
+            "safe path url: https://example.com:8080/items@latest",
+            "safe prose: note on cookie: see RFC 6265",
+            "jwt: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkaWQ6cGxjOjEyMzQ1NiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "Cookie: pds_session=secretcookie999",
+            "Set-Cookie: sid=topsecret; HttpOnly",
+            "git clone https://user:my_git_password@git.example.com/org/repo.git",
+            "hf: hf_abcdefghijklmnopqrstuvwxyzABCD",
+            "age: AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+            "PDS_ACCOUNT_PASSWORD=abcd-efgh-ijkl-mnop",
+        ]
+        .join("\n");
+        let redacted_text = basic_redact(&text);
+        assert!(redacted_text.contains("https://julian.levhicks.com@tangled.org/atlens"));
+        assert!(redacted_text.contains("https://example.com:8080/items@latest"));
+        assert!(redacted_text.contains("safe prose: note on cookie: see RFC 6265"));
+        assert!(!redacted_text.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        assert!(!redacted_text.contains("secretcookie999"));
+        assert!(!redacted_text.contains("topsecret"));
+        assert!(!redacted_text.contains("my_git_password"));
+        assert!(!redacted_text.contains("hf_abcdefghijklmnopqrstuvwxyzABCD"));
+        assert!(!redacted_text.contains("AGE-SECRET-KEY-1"));
+        assert!(!redacted_text.contains("abcd-efgh-ijkl-mnop"));
     }
 }

@@ -2,11 +2,12 @@
 
 ## Authentication & Scopes
 
-- HTTP bearer tokens are stored as salted **Argon2id** PHC hashes in `ATLENS_API_TOKENS` (semicolon- or newline-separated `name:scope:$argon2id$...` entries).
+- HTTP bearer tokens are stored as salted **Argon2id** PHC hashes in `ATLENS_API_TOKENS` or a secret file via `--api-tokens-file` / `ATLENS_API_TOKENS_FILE` (semicolon- or newline-separated `name:scope:$argon2id$...` entries). When placing PHC entries in a Docker Compose `.env` file, wrap the value in single quotes (`'...'`) so Compose does not interpolate `$argon2id$...`.
 - Supported scopes:
   - `read` — status, collections, query, aggregate, record retrieval, and non-SQL MCP tools
   - `sql` (or `read+sql`) — everything in `read`, plus `POST /sql` and the `sql_query` MCP tool
-- Verified tokens are cached in memory for 300s under an ephemeral per-process **keyed-BLAKE3** digest; cache misses run Argon2id on Tokio's blocking thread pool so invalid-token traffic cannot stall async worker threads.
+- Verified tokens are cached in memory for 300s (capped at 1,024 entries) under an ephemeral per-process **keyed-BLAKE3** digest. Bearer headers exceeding 512 bytes are rejected upfront, and Argon2id cache misses run on Tokio's blocking thread pool behind a bounded concurrency semaphore (failing fast with `429 Too Many Requests` under invalid-token floods so memory and CPU stay bounded).
+- HTTP responses emit `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, cap JSON request bodies at 256 KiB, and sanitize unexpected `500` internal/database errors so connection strings or upstream credentials are never echoed to clients.
 
 ## Safe Bind & CORS Defaults
 
@@ -17,8 +18,8 @@
 
 `atlens sql`, `POST /sql`, and the `sql_query` MCP tool:
 
-1. Validate queries as a single `SELECT` or `WITH ... SELECT` statement with balanced parentheses and no unquoted semicolons, SQL comments (`--`, `/* */`), or dollar-quoted strings.
-2. Wrap execution in `SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout = '5000ms'`, `SET LOCAL lock_timeout = '2000ms'`, and a `LIMIT` cap (default 100, max 500), followed by an unconditional `ROLLBACK`.
+1. Validate queries as a single `SELECT` or `WITH ... SELECT` statement with balanced parentheses and no unquoted semicolons, SQL comments (`--`, `/* */`), dollar-quoted strings, Unicode-escaped identifiers/literals (`U&'...'` / `U&"..."`), data-modifying CTE keywords, or dangerous PostgreSQL session/filesystem/admin functions and catalogs (`set_config`, `current_setting`, `pg_read_*`, `pg_ls_*`, `pg_stat_file`, `pg_sleep*`, `pg_advisory_*`, `pg_terminate_backend`, `lo_*`, `dblink*`, `pg_authid`, `pg_shadow`, `pg_settings`, `pg_stat_activity`, etc.).
+2. Drop superuser/owner privileges inside the transaction via `SET LOCAL ROLE atlens_sql_sandbox` (a `NOLOGIN NOINHERIT` role granted `SELECT` only on the 5 `atlens` tables/view), alongside `SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout = '5000ms'`, `SET LOCAL lock_timeout = '2000ms'`, `SET LOCAL idle_in_transaction_session_timeout = '5000ms'`, `SET LOCAL search_path = pg_catalog, public`, and a `LIMIT` cap (default 100, max 500), followed by an unconditional `ROLLBACK`.
 3. Can be disabled completely via `--disable-sql`.
 
 ## Bounded Blob Fetching & Decompression
@@ -28,6 +29,6 @@
 
 ## Transcript Redaction (`push-session`)
 
-`atlens push-session` performs lightweight defense-in-depth redaction (PEM/OpenSSH private key blocks, `Authorization: Bearer`, `x-api-key`, `atlens_`, common cloud/VCS/AI API key prefixes, and database URLs with embedded passwords) while preserving valid JSON/JSONL syntax.
+`atlens push-session` performs lightweight defense-in-depth redaction (structured JSON credential keys such as `password`/`accessJwt`/`refreshJwt`/`authorization`/`apiKey`/`cookie`, signed 3-part JWTs `eyJ...`, PEM/OpenSSH private key blocks, `AGE-SECRET-KEY-1`, `Authorization: Bearer`, `Cookie`/`Set-Cookie`, `x-api-key`, `atlens_`, common cloud/VCS/AI/registry token prefixes, and HTTP/database URLs with embedded `user:pass@host` credentials) while preserving valid JSON/JSONL syntax.
 
 For sensitive corpora, pair `push-session` with a dedicated source-side secret scanner (such as `detect-secrets` or `gitleaks`) before uploading.

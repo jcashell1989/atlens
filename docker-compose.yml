@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-atlens}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-atlens_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-atlens}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5439}:5432"
@@ -25,12 +25,14 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-atlens}:${POSTGRES_PASSWORD:-atlens_dev_password}@postgres:5432/${POSTGRES_DB:-atlens}
+      DATABASE_URL: postgres://${POSTGRES_USER:-atlens}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-atlens}
       PDS_URL: ${PDS_URL:?Set PDS_URL in .env}
       PDS_ACCOUNT_HANDLE: ${PDS_ACCOUNT_HANDLE:?Set PDS_ACCOUNT_HANDLE in .env}
       PDS_ACCOUNT_PASSWORD: ${PDS_ACCOUNT_PASSWORD:?Set PDS_ACCOUNT_PASSWORD in .env}
-      # Generate with: docker compose run --rm atlens mint-token --name reader --scope read
+      # Generate with: docker compose run --no-deps --rm atlens mint-token --name reader --scope read
+      # Wrap in single quotes in .env so Docker Compose does not expand `$argon2id$...` variables.
       ATLENS_API_TOKENS: ${ATLENS_API_TOKENS:-}
+      ATLENS_API_TOKENS_FILE: ${ATLENS_API_TOKENS_FILE:-}
       # Optional single dev token (prefer ATLENS_API_TOKENS in production)
       ATLENS_API_TOKEN: ${ATLENS_API_TOKEN:-}
       # Optional OpenAI-compatible embeddings endpoint for pgvector + hybrid RRF search

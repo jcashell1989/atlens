@@ -1,3 +1,4 @@
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -7,13 +8,24 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 6;
 const DEFAULT_BATCH_TIMEOUT_SECS: u64 = 120;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Embedder {
     http: Client,
     endpoint: String,
     pub model: String,
     api_key: Option<String>,
     query_timeout: Duration,
+}
+
+impl fmt::Debug for Embedder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Embedder")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("query_timeout", &self.query_timeout)
+            .finish()
+    }
 }
 
 #[derive(Serialize)]

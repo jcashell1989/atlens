@@ -1,9 +1,10 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing::error;
 
 use crate::embed::Embedder;
-use crate::store::{AggregateParams, QueryParams, Store};
+use crate::store::{AggregateParams, InputError, QueryParams, Store};
 
 /// Runs a newline-delimited JSON-RPC 2.0 MCP server over stdio.
 /// Exposes schema-agnostic discovery, structured + FTS + vector + hybrid RRF search,
@@ -110,19 +111,27 @@ pub async fn handle_message(
                         ]
                     }
                 }),
-                Err(err) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "isError": true,
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": format!("Tool error: {err}")
-                            }
-                        ]
-                    }
-                }),
+                Err(err) => {
+                    let msg = if let Some(input_err) = err.downcast_ref::<InputError>() {
+                        format!("Tool error: {input_err}")
+                    } else {
+                        error!(tool = name, error = ?err, "MCP tool failed with internal error");
+                        "Tool error: internal server error".to_string()
+                    };
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": msg
+                                }
+                            ]
+                        }
+                    })
+                }
             }
         }
         _ => json!({
@@ -240,6 +249,10 @@ fn tool_definitions(enable_sql: bool) -> Vec<Value> {
     tools
 }
 
+fn input_err(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(InputError(msg.into()))
+}
+
 async fn dispatch_tool(
     store: &Store,
     enable_sql: bool,
@@ -253,34 +266,36 @@ async fn dispatch_tool(
         "describe_collection" => {
             let collection = args["collection"]
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing required field: collection"))?;
+                .ok_or_else(|| input_err("Missing required field: collection"))?;
             let space_uri = args["space_uri"].as_str();
             let desc = store.describe_collection(collection, space_uri).await?;
             Ok(serde_json::to_value(desc)?)
         }
         "query_records" => {
-            let params: QueryParams = serde_json::from_value(args)?;
+            let params: QueryParams = serde_json::from_value(args)
+                .map_err(|e| input_err(format!("Invalid query_records arguments: {e}")))?;
             let hits = store.query_records(&params, embedder).await?;
             Ok(json!({ "count": hits.len(), "records": hits }))
         }
         "aggregate_records" => {
-            let params: AggregateParams = serde_json::from_value(args)?;
+            let params: AggregateParams = serde_json::from_value(args)
+                .map_err(|e| input_err(format!("Invalid aggregate_records arguments: {e}")))?;
             let buckets = store.aggregate_records(&params).await?;
             Ok(json!({ "buckets": buckets }))
         }
         "get_record" => {
             let space_uri = args["space_uri"]
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing space_uri"))?;
+                .ok_or_else(|| input_err("Missing space_uri"))?;
             let repo_did = args["repo_did"]
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing repo_did"))?;
+                .ok_or_else(|| input_err("Missing repo_did"))?;
             let collection = args["collection"]
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing collection"))?;
+                .ok_or_else(|| input_err("Missing collection"))?;
             let rkey = args["rkey"]
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing rkey"))?;
+                .ok_or_else(|| input_err("Missing rkey"))?;
             let detail = store
                 .get_record(space_uri, repo_did, collection, rkey)
                 .await?;
@@ -288,14 +303,14 @@ async fn dispatch_tool(
         }
         "sql_query" => {
             if !enable_sql {
-                anyhow::bail!("sql_query is disabled");
+                return Err(input_err("sql_query is disabled"));
             }
             let sql = args["sql"]
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing sql"))?;
+                .ok_or_else(|| input_err("Missing sql"))?;
             let max_rows = args["max_rows"].as_u64().unwrap_or(100) as usize;
             store.read_only_sql(sql, max_rows).await
         }
-        other => anyhow::bail!("Unknown tool: {other}"),
+        other => Err(input_err(format!("Unknown tool: {other}"))),
     }
 }

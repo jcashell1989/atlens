@@ -5,8 +5,9 @@ use argon2::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -17,14 +18,19 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
-use tracing::info;
+use tracing::{error, info};
 
 use crate::embed::Embedder;
 use crate::mcp;
-use crate::store::{AggregateParams, QueryParams, Store};
+use crate::store::{AggregateParams, InputError, QueryParams, Store};
 
 const VERIFY_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_VERIFY_CACHE_ENTRIES: usize = 1024;
+const MAX_BEARER_TOKEN_BYTES: usize = 512;
+const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenScope {
@@ -127,22 +133,42 @@ struct CachedAuth {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifyOutcome {
+    Valid(String, TokenScope),
+    Invalid,
+    RateLimited,
+}
+
 #[derive(Clone)]
 pub struct TokenVerifier {
     tokens: Arc<Vec<HashedToken>>,
     /// Per-process random 256-bit BLAKE3 key for indexing the hot verification cache in RAM.
     cache_key: [u8; 32],
     cache: Arc<RwLock<HashMap<[u8; 32], CachedAuth>>>,
+    /// Bounds concurrent CPU/memory-heavy Argon2id cache-miss checks (~19 MiB each).
+    verify_semaphore: Arc<Semaphore>,
 }
 
 impl TokenVerifier {
     pub fn new(tokens: Vec<HashedToken>) -> Self {
+        let default_permits = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        Self::with_max_concurrent_verifications(tokens, default_permits)
+    }
+
+    pub fn with_max_concurrent_verifications(
+        tokens: Vec<HashedToken>,
+        max_concurrent: usize,
+    ) -> Self {
         let mut cache_key = [0u8; 32];
         OsRng.fill_bytes(&mut cache_key);
         Self {
             tokens: Arc::new(tokens),
             cache_key,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            verify_semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
     }
 
@@ -150,16 +176,27 @@ impl TokenVerifier {
         self.tokens.is_empty()
     }
 
-    fn verify(&self, raw_token: &str) -> Option<(String, TokenScope)> {
-        let key_digest: [u8; 32] = *blake3::keyed_hash(&self.cache_key, raw_token.as_bytes()).as_bytes();
+    fn check_cache(&self, key_digest: &[u8; 32]) -> Option<(String, TokenScope)> {
         let now = Instant::now();
-
-        // 1. Fast path: ephemeral keyed-BLAKE3 in-memory cache
         if let Ok(guard) = self.cache.read()
-            && let Some(entry) = guard.get(&key_digest)
+            && let Some(entry) = guard.get(key_digest)
             && entry.expires_at > now
         {
             return Some((entry.name.clone(), entry.scope));
+        }
+        None
+    }
+
+    fn verify(&self, raw_token: &str) -> Option<(String, TokenScope)> {
+        if raw_token.is_empty() || raw_token.len() > MAX_BEARER_TOKEN_BYTES {
+            return None;
+        }
+        let key_digest: [u8; 32] =
+            *blake3::keyed_hash(&self.cache_key, raw_token.as_bytes()).as_bytes();
+
+        // 1. Fast path: ephemeral keyed-BLAKE3 in-memory cache
+        if let Some(hit) = self.check_cache(&key_digest) {
+            return Some(hit);
         }
 
         // 2. Slow path: full Argon2id verification against configured PHC hashes
@@ -168,8 +205,12 @@ impl TokenVerifier {
             if let Ok(parsed) = PasswordHash::new(&tok.phc_hash)
                 && argon2.verify_password(raw_token.as_bytes(), &parsed).is_ok()
             {
+                let now = Instant::now();
                 if let Ok(mut guard) = self.cache.write() {
                     guard.retain(|_, v| v.expires_at > now);
+                    if guard.len() >= MAX_VERIFY_CACHE_ENTRIES {
+                        guard.clear();
+                    }
                     guard.insert(
                         key_digest,
                         CachedAuth {
@@ -186,24 +227,36 @@ impl TokenVerifier {
     }
 
     /// Async verification that checks the in-memory BLAKE3 cache immediately and
-    /// offloads CPU-bound Argon2id verification to Tokio's blocking thread pool.
-    async fn verify_async(&self, raw_token: &str) -> Option<(String, TokenScope)> {
+    /// gates CPU/memory-bound Argon2id cache misses behind a bounded semaphore.
+    async fn verify_async(&self, raw_token: &str) -> VerifyOutcome {
+        if raw_token.is_empty() || raw_token.len() > MAX_BEARER_TOKEN_BYTES {
+            return VerifyOutcome::Invalid;
+        }
         let key_digest: [u8; 32] =
             *blake3::keyed_hash(&self.cache_key, raw_token.as_bytes()).as_bytes();
-        let now = Instant::now();
-        if let Ok(guard) = self.cache.read()
-            && let Some(entry) = guard.get(&key_digest)
-            && entry.expires_at > now
-        {
-            return Some((entry.name.clone(), entry.scope));
+        if let Some((name, scope)) = self.check_cache(&key_digest) {
+            return VerifyOutcome::Valid(name, scope);
+        }
+
+        let Ok(Ok(_permit)) = tokio::time::timeout(
+            ARGON2_ACQUIRE_TIMEOUT,
+            self.verify_semaphore.clone().acquire_owned(),
+        )
+        .await
+        else {
+            return VerifyOutcome::RateLimited;
+        };
+
+        if let Some((name, scope)) = self.check_cache(&key_digest) {
+            return VerifyOutcome::Valid(name, scope);
         }
 
         let verifier = self.clone();
         let owned = raw_token.to_string();
-        tokio::task::spawn_blocking(move || verifier.verify(&owned))
-            .await
-            .ok()
-            .flatten()
+        match tokio::task::spawn_blocking(move || verifier.verify(&owned)).await {
+            Ok(Some((name, scope))) => VerifyOutcome::Valid(name, scope),
+            _ => VerifyOutcome::Invalid,
+        }
     }
 }
 
@@ -211,7 +264,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let header = headers.get("authorization")?.to_str().ok()?.trim();
     if header.len() >= 7 && header[..7].eq_ignore_ascii_case("bearer ") {
         let tok = header[7..].trim();
-        if !tok.is_empty() {
+        if !tok.is_empty() && tok.len() <= MAX_BEARER_TOKEN_BYTES {
             return Some(tok);
         }
     }
@@ -247,19 +300,30 @@ impl AppState {
             return Ok(("open".to_string(), TokenScope::Sql));
         }
         let Some(raw_token) = extract_bearer_token(headers) else {
+            let has_auth_header = headers.contains_key("authorization");
+            let msg = if has_auth_header {
+                "Invalid Bearer token"
+            } else {
+                "Missing Bearer token"
+            };
             return Err((
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "Missing Bearer token" })),
+                Json(json!({ "error": msg })),
             )
                 .into_response());
         };
         match self.verifier.verify_async(raw_token).await {
-            None => Err((
+            VerifyOutcome::Valid(name, scope) => Ok((name, scope)),
+            VerifyOutcome::Invalid => Err((
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "Invalid Bearer token" })),
             )
                 .into_response()),
-            Some((name, scope)) => Ok((name, scope)),
+            VerifyOutcome::RateLimited => Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "Too many concurrent authentication attempts" })),
+            )
+                .into_response()),
         }
     }
 
@@ -286,12 +350,34 @@ impl From<anyhow::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(input_err) = self.0.downcast_ref::<InputError>() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": input_err.to_string() })),
+            )
+                .into_response();
+        }
+        error!(error = ?self.0, "HTTP handler failed with internal error");
         (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": self.0.to_string() })),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Internal server error" })),
         )
             .into_response()
     }
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 #[derive(Deserialize)]
@@ -325,6 +411,8 @@ pub fn router(state: AppState, cors_origins: &[String]) -> Result<Router> {
         .route("/record", get(get_record))
         .route("/sql", post(run_sql))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state);
 
     if !cors_origins.is_empty() {
@@ -598,5 +686,66 @@ mod tests {
 
         h.insert("authorization", HeaderValue::from_static("Basic abc"));
         assert_eq!(extract_bearer_token(&h), None);
+
+        let oversized = format!("Bearer {}", "a".repeat(MAX_BEARER_TOKEN_BYTES + 1));
+        h.insert(
+            "authorization",
+            HeaderValue::from_str(&oversized).unwrap(),
+        );
+        assert_eq!(extract_bearer_token(&h), None);
+    }
+
+    #[tokio::test]
+    async fn rate_limits_concurrent_argon2id_cache_misses_while_allowing_cached_tokens() {
+        let (read_raw, read_phc) = mint_token().unwrap();
+        let parsed = HashedToken::parse_list(&format!("reader:read:{read_phc}")).unwrap();
+        let verifier = TokenVerifier::with_max_concurrent_verifications(parsed, 1);
+
+        // Warm the keyed-BLAKE3 cache for the valid token
+        assert_eq!(
+            verifier.verify_async(&read_raw).await,
+            VerifyOutcome::Valid("reader".to_string(), TokenScope::Read)
+        );
+
+        // Hold the single Argon2id slow-path permit to simulate an active flood
+        let _held = verifier
+            .verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        // Cached valid token bypasses the semaphore and returns immediately
+        assert_eq!(
+            verifier.verify_async(&read_raw).await,
+            VerifyOutcome::Valid("reader".to_string(), TokenScope::Read)
+        );
+
+        // Uncached invalid token times out cleanly with RateLimited instead of spawning unbounded Argon2id threads
+        assert_eq!(
+            verifier.verify_async("invalid-flood-token").await,
+            VerifyOutcome::RateLimited
+        );
+    }
+
+    #[tokio::test]
+    async fn sanitizes_internal_errors_while_preserving_input_validation_errors() {
+        let bad_req = ApiError(anyhow::Error::new(InputError(
+            "Only SELECT or WITH ... SELECT queries are allowed".to_string(),
+        )))
+        .into_response();
+        assert_eq!(bad_req.status(), StatusCode::BAD_REQUEST);
+
+        let internal = ApiError(anyhow::anyhow!(
+            "pool timed out connecting to postgres://atlens:supersecret@db:5432/atlens"
+        ))
+        .into_response();
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body_bytes = axum::body::to_bytes(internal.into_body(), 4096)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(!body_str.contains("supersecret"));
+        assert!(body_str.contains("Internal server error"));
     }
 }
