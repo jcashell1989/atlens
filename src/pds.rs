@@ -118,6 +118,21 @@ fn is_expired_token(status: StatusCode, body: &str) -> bool {
     false
 }
 
+fn is_xrpc_not_supported(status: StatusCode, body: &str) -> bool {
+    if matches!(status, StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED) {
+        return true;
+    }
+    if status == StatusCode::BAD_REQUEST
+        && let Ok(err) = serde_json::from_str::<ErrorBody>(body)
+    {
+        return matches!(
+            err.error.as_deref(),
+            Some("XRPCNotSupported" | "MethodNotImplemented")
+        );
+    }
+    false
+}
+
 impl PdsClient {
     pub fn new(base_url: &str) -> Result<Self> {
         let mut normalized = base_url.trim_end_matches('/').to_string();
@@ -353,6 +368,13 @@ impl PdsClient {
                 .send_authed_text(|http, auth| Ok(http.get(url.clone()).header("authorization", auth)))
                 .await
                 .context("listSpaces HTTP request failed")?;
+            if is_xrpc_not_supported(status, &text) {
+                warn!(
+                    %status,
+                    "PDS does not expose com.atproto.space.listSpaces; skipping Spaces discovery"
+                );
+                return Ok(Vec::new());
+            }
             if !status.is_success() {
                 bail!("listSpaces failed ({status}): {text}");
             }
@@ -621,6 +643,20 @@ mod tests {
         assert!(!is_expired_token(
             StatusCode::BAD_REQUEST,
             r#"{"error":"RepoNotFound","message":"Missing repo"}"#
+        ));
+    }
+
+    #[test]
+    fn detects_unsupported_spaces_xrpc() {
+        assert!(is_xrpc_not_supported(StatusCode::NOT_IMPLEMENTED, ""));
+        assert!(is_xrpc_not_supported(StatusCode::NOT_FOUND, "Not Found"));
+        assert!(is_xrpc_not_supported(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"XRPCNotSupported","message":"XRPC Not Supported"}"#
+        ));
+        assert!(!is_xrpc_not_supported(
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":"AuthMissing"}"#
         ));
     }
 }

@@ -33,16 +33,17 @@ ATProto PDS (Spaces + public repo + compressed blobs)
 
 ## Quickstart
 
-Requires **Rust 1.85+**, **PostgreSQL 16+ with `pgvector`**, and an **ATProto PDS** account.
+Requires **Rust 1.85+**, **PostgreSQL 16+ with `pgvector`**, and an **ATProto PDS** account (or just Docker Compose).
+
+```bash
+cp .env.example .env          # add your PDS URL, handle, App Password, and API token
+docker compose up -d          # starts pgvector/pgvector:pg17 + atlens on 127.0.0.1:3100
+```
+
+Or build and run locally with Cargo / Nix:
 
 ```bash
 cargo build --release --locked
-
-export DATABASE_URL="postgres://atlens:...@127.0.0.1:5439/atlens"
-export PDS_URL="http://127.0.0.1:3000"
-export PDS_ACCOUNT_HANDLE="you.pds.example.com"
-export PDS_ACCOUNT_PASSWORD="..."
-
 ./target/release/atlens sync
 ./target/release/atlens serve   # HTTP API + Streamable HTTP MCP (127.0.0.1:3100)
 ./target/release/atlens mcp     # MCP over stdio
@@ -50,9 +51,10 @@ export PDS_ACCOUNT_PASSWORD="..."
 
 ## Documentation
 
-- [Quickstart & CLI Guide](docs/quickstart.md) — Docker `pgvector` setup, syncing, embeddings, queries, and pushing sessions
+- [Quickstart & CLI Guide](docs/quickstart.md) — local setup, syncing, embeddings, queries, and pushing sessions
+- [PDS & Spaces Compatibility](docs/pds-compatibility.md) — supported PDS modes, App Passwords, and XRPC endpoints used
 - [HTTP API & MCP Reference](docs/interfaces.md) — routes, client config, and MCP tools
-- [Security Model](docs/security.md) — auth tokens, loopback/CORS defaults, read-only SQL sandboxing, and blob limits
+- [Security Model](docs/security.md) & [SECURITY.md](SECURITY.md) — auth tokens, bind/CORS defaults, SQL sandboxing, and disclosure
 
 ## License
 

@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-atlens}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-atlens_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-atlens}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5439}:5432"
+    volumes:
+      - atlens_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-atlens} -d ${POSTGRES_DB:-atlens}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  atlens:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-atlens}:${POSTGRES_PASSWORD:-atlens_dev_password}@postgres:5432/${POSTGRES_DB:-atlens}
+      PDS_URL: ${PDS_URL:?Set PDS_URL in .env}
+      PDS_ACCOUNT_HANDLE: ${PDS_ACCOUNT_HANDLE:?Set PDS_ACCOUNT_HANDLE in .env}
+      PDS_ACCOUNT_PASSWORD: ${PDS_ACCOUNT_PASSWORD:?Set PDS_ACCOUNT_PASSWORD in .env}
+      # Generate with: docker compose run --rm atlens mint-token --name reader --scope read
+      ATLENS_API_TOKENS: ${ATLENS_API_TOKENS:-}
+      # Optional single dev token (prefer ATLENS_API_TOKENS in production)
+      ATLENS_API_TOKEN: ${ATLENS_API_TOKEN:-}
+      # Optional OpenAI-compatible embeddings endpoint for pgvector + hybrid RRF search
+      EMBED_URL: ${EMBED_URL:-}
+      EMBED_MODEL: ${EMBED_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBED_API_KEY: ${EMBED_API_KEY:-}
+      ATLENS_EMBED_INTERVAL_SECS: ${ATLENS_EMBED_INTERVAL_SECS:-0}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "127.0.0.1:${ATLENS_PORT:-3100}:3100"
+    command:
+      - serve
+      - --bind
+      - 0.0.0.0:3100
+      - --sync-interval-secs
+      - "${SYNC_INTERVAL_SECS:-30}"
+
+volumes:
+  atlens_pgdata:

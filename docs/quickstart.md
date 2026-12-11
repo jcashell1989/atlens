@@ -1,10 +1,25 @@
 # Quickstart & CLI Guide
 
-## Prerequisites
+## Option A: Docker Compose (Fastest)
 
-- **Rust 1.85+** (edition 2024)
+```bash
+cp .env.example .env
+# Edit .env with your PDS_URL, PDS_ACCOUNT_HANDLE, PDS_ACCOUNT_PASSWORD (use an App Password on public PDSs)
+
+# Mint an Argon2id API token entry and paste it into ATLENS_API_TOKENS in .env
+docker compose run --rm atlens mint-token --name reader --scope read
+
+# Start Postgres (pgvector) + atlens HTTP/MCP server with background sync
+docker compose up -d
+```
+
+## Option B: Build from Source
+
+### Prerequisites
+
+- **Rust 1.85+** (edition 2024) — or **Nix** (`nix develop` / `nix build`)
 - **PostgreSQL 16+ with `pgvector` and `pg_trgm`** (migrations require `CREATE EXTENSION vector` and `CREATE EXTENSION pg_trgm`)
-- An **ATProto PDS** account (with Spaces enabled for `personalspace` sync, or standard public repo sync)
+- An **ATProto PDS** account (Spaces-enabled PDS for `personalspace`, or any standard ATProto PDS with an App Password for public repo sync)
 
 Start a fresh local Postgres + `pgvector` instance with Docker:
 
