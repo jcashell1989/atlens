@@ -48,13 +48,24 @@ pub struct PdsClient {
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionResponse {
     pub did: String,
     pub handle: String,
     pub access_jwt: String,
     pub refresh_jwt: String,
+}
+
+impl fmt::Debug for SessionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionResponse")
+            .field("did", &self.did)
+            .field("handle", &self.handle)
+            .field("access_jwt", &"[REDACTED]")
+            .field("refresh_jwt", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -7,7 +7,7 @@
 ./target/release/atlens mint-token --name reader --scope read
 
 # Start HTTP API + Streamable HTTP MCP (with optional background sync)
-export ATLENS_API_TOKENS="reader:read:$argon2id$..."
+export ATLENS_API_TOKENS='reader:read:$argon2id$...'
 ./target/release/atlens serve --bind 127.0.0.1:3100 --sync-interval-secs 30
 ```
 

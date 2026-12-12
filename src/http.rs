@@ -4,7 +4,7 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -31,6 +31,7 @@ const MAX_VERIFY_CACHE_ENTRIES: usize = 1024;
 const MAX_BEARER_TOKEN_BYTES: usize = 512;
 const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
+const MAX_MCP_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenScope {
@@ -52,47 +53,55 @@ impl HashedToken {
     /// entries are separated by `;` (semicolon) or newlines.
     pub fn parse_list(raw: &str) -> Result<Vec<Self>> {
         let mut out = Vec::new();
-        for entry in raw
-            .split([';', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let mut parts = entry.splitn(3, ':');
-            let name = parts
-                .next()
+        for line in raw.lines() {
+            let trimmed_line = line.trim();
+            if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+                continue;
+            }
+            for entry in trimmed_line
+                .split(';')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Missing token name (expected name:scope:$argon2id$...)"))?
-                .to_string();
-            let scope_str = parts
-                .next()
-                .map(str::trim)
-                .ok_or_else(|| anyhow!("Missing token scope for '{name}'"))?;
-            let phc = parts
-                .next()
-                .map(str::trim)
-                .ok_or_else(|| anyhow!("Missing Argon2id PHC hash for '{name}'"))?;
+            {
+                let mut parts = entry.splitn(3, ':');
+                let name = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!("Missing token name (expected name:scope:$argon2id$...)")
+                    })?
+                    .to_string();
+                let scope_str = parts
+                    .next()
+                    .map(str::trim)
+                    .ok_or_else(|| anyhow!("Missing token scope for '{name}'"))?;
+                let phc = parts
+                    .next()
+                    .map(str::trim)
+                    .ok_or_else(|| anyhow!("Missing Argon2id PHC hash for '{name}'"))?;
 
-            let scope = match scope_str {
-                "read" => TokenScope::Read,
-                "sql" | "read+sql" => TokenScope::Sql,
-                other => bail!("Invalid token scope '{other}' (expected 'read' or 'sql')"),
-            };
+                let scope = match scope_str {
+                    "read" => TokenScope::Read,
+                    "sql" | "read+sql" => TokenScope::Sql,
+                    other => bail!("Invalid token scope '{other}' (expected 'read' or 'sql')"),
+                };
 
-            let parsed = PasswordHash::new(phc)
-                .map_err(|e| anyhow!("Invalid Argon2id PHC hash for '{name}': {e}"))?;
-            if parsed.algorithm.as_str() != "argon2id" {
-                bail!(
-                    "Unsupported hash algorithm '{}' for '{name}' (only argon2id is accepted)",
-                    parsed.algorithm
-                );
+                let parsed = PasswordHash::new(phc)
+                    .map_err(|e| anyhow!("Invalid Argon2id PHC hash for '{name}': {e}"))?;
+                if parsed.algorithm.as_str() != "argon2id" {
+                    bail!(
+                        "Unsupported hash algorithm '{}' for '{name}' (only argon2id is accepted)",
+                        parsed.algorithm
+                    );
+                }
+
+                out.push(Self {
+                    name,
+                    scope,
+                    phc_hash: phc.to_string(),
+                });
             }
-
-            out.push(Self {
-                name,
-                scope,
-                phc_hash: phc.to_string(),
-            });
         }
         Ok(out)
     }
@@ -238,7 +247,7 @@ impl TokenVerifier {
             return VerifyOutcome::Valid(name, scope);
         }
 
-        let Ok(Ok(_permit)) = tokio::time::timeout(
+        let Ok(Ok(permit)) = tokio::time::timeout(
             ARGON2_ACQUIRE_TIMEOUT,
             self.verify_semaphore.clone().acquire_owned(),
         )
@@ -253,7 +262,14 @@ impl TokenVerifier {
 
         let verifier = self.clone();
         let owned = raw_token.to_string();
-        match tokio::task::spawn_blocking(move || verifier.verify(&owned)).await {
+        // Move `permit` into the blocking closure so cancelled HTTP requests cannot release
+        // the semaphore slot while the OS thread is still computing Argon2id.
+        match tokio::task::spawn_blocking(move || {
+            let _held_permit = permit;
+            verifier.verify(&owned)
+        })
+        .await
+        {
             Ok(Some((name, scope))) => VerifyOutcome::Valid(name, scope),
             _ => VerifyOutcome::Invalid,
         }
@@ -326,18 +342,6 @@ impl AppState {
                 .into_response()),
         }
     }
-
-    async fn authorize(&self, headers: &HeaderMap, required: TokenScope) -> Result<(), Response> {
-        let (name, scope) = self.authenticate(headers).await?;
-        if required == TokenScope::Sql && scope != TokenScope::Sql {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": format!("Token '{name}' lacks 'sql' scope") })),
-            )
-                .into_response());
-        }
-        Ok(())
-    }
 }
 
 struct ApiError(anyhow::Error);
@@ -399,10 +403,33 @@ struct SqlRequest {
     max_rows: Option<usize>,
 }
 
+#[derive(Clone, Debug)]
+struct AuthenticatedClient {
+    name: String,
+    scope: TokenScope,
+}
+
+async fn require_authenticated(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    match state.authenticate(req.headers()).await {
+        Ok((name, scope)) => {
+            req.extensions_mut()
+                .insert(AuthenticatedClient { name, scope });
+            next.run(req).await
+        }
+        Err(resp) => resp,
+    }
+}
+
 pub fn router(state: AppState, cors_origins: &[String]) -> Result<Router> {
-    let mut app = Router::new()
+    let public_routes = Router::new()
         .route("/healthz", get(health))
-        .route("/health", get(health))
+        .route("/health", get(health));
+
+    let protected_routes = Router::new()
         .route("/status", get(status))
         .route("/collections", get(list_collections))
         .route("/collections/{collection}", get(describe_collection))
@@ -411,6 +438,13 @@ pub fn router(state: AppState, cors_origins: &[String]) -> Result<Router> {
         .route("/record", get(get_record))
         .route("/sql", post(run_sql))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_authenticated,
+        ));
+
+    let mut app = public_routes
+        .merge(protected_routes)
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(middleware::from_fn(security_headers))
         .with_state(state);
@@ -474,36 +508,20 @@ async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "atlens" }))
 }
 
-async fn status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    if let Err(resp) = state.authorize(&headers, TokenScope::Read).await {
-        return Ok(resp);
-    }
+async fn status(State(state): State<AppState>) -> Result<Response, ApiError> {
     Ok(Json(state.store.status().await?).into_response())
 }
 
-async fn list_collections(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    if let Err(resp) = state.authorize(&headers, TokenScope::Read).await {
-        return Ok(resp);
-    }
+async fn list_collections(State(state): State<AppState>) -> Result<Response, ApiError> {
     let cols = state.store.list_collections().await?;
     Ok(Json(json!({ "collections": cols })).into_response())
 }
 
 async fn describe_collection(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(collection): Path<String>,
     Query(q): Query<DescribeQuery>,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = state.authorize(&headers, TokenScope::Read).await {
-        return Ok(resp);
-    }
     let desc = state
         .store
         .describe_collection(&collection, q.space.as_deref())
@@ -513,12 +531,8 @@ async fn describe_collection(
 
 async fn query_records(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(params): Json<QueryParams>,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = state.authorize(&headers, TokenScope::Read).await {
-        return Ok(resp);
-    }
     let hits = state
         .store
         .query_records(&params, state.embedder.as_ref())
@@ -528,24 +542,16 @@ async fn query_records(
 
 async fn aggregate_records(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(params): Json<AggregateParams>,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = state.authorize(&headers, TokenScope::Read).await {
-        return Ok(resp);
-    }
     let buckets = state.store.aggregate_records(&params).await?;
     Ok(Json(json!({ "buckets": buckets })).into_response())
 }
 
 async fn get_record(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(q): Query<GetRecordQuery>,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = state.authorize(&headers, TokenScope::Read).await {
-        return Ok(resp);
-    }
     match state
         .store
         .get_record(&q.space, &q.did, &q.collection, &q.rkey)
@@ -562,11 +568,15 @@ async fn get_record(
 
 async fn run_sql(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<AuthenticatedClient>,
     Json(req): Json<SqlRequest>,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = state.authorize(&headers, TokenScope::Sql).await {
-        return Ok(resp);
+    if client.scope != TokenScope::Sql {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("Token '{}' lacks 'sql' scope", client.name) })),
+        )
+            .into_response());
     }
     if !state.enable_sql {
         return Ok((
@@ -586,17 +596,19 @@ async fn run_sql(
 /// MCP 2024-11-05 / 2025-03-26 / 2025-06-18 Streamable HTTP clients.
 async fn mcp_post(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<AuthenticatedClient>,
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let (_name, scope) = match state.authenticate(&headers).await {
-        Ok(auth) => auth,
-        Err(resp) => return Ok(resp),
-    };
-    let allow_sql = state.enable_sql && scope == TokenScope::Sql;
+    let allow_sql = state.enable_sql && client.scope == TokenScope::Sql;
 
     match payload {
         Value::Array(batch) => {
+            if batch.len() > MAX_MCP_BATCH_SIZE {
+                return Err(ApiError(anyhow::Error::new(InputError(format!(
+                    "MCP batch size {} exceeds maximum of {MAX_MCP_BATCH_SIZE}",
+                    batch.len()
+                )))));
+            }
             let mut responses = Vec::new();
             for item in batch {
                 if let Some(resp) =
@@ -747,5 +759,14 @@ mod tests {
         let body_str = String::from_utf8_lossy(&body_bytes);
         assert!(!body_str.contains("supersecret"));
         assert!(body_str.contains("Internal server error"));
+    }
+
+    #[test]
+    fn parses_tokens_file_with_comments_and_blank_lines() {
+        let (_raw, phc) = mint_token().unwrap();
+        let file_content = format!("# Scoped tokens for production\n\nreader:read:{phc}\n# trailing comment\n");
+        let parsed = HashedToken::parse_list(&file_content).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "reader");
     }
 }

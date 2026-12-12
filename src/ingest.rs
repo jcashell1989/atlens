@@ -230,8 +230,8 @@ fn analyze_transcript(
 /// For production lab corpora, pair with your full source-side redactor (`detect-secrets`).
 pub fn basic_redact(input: &str) -> String {
     let trimmed = input.trim();
-    // 1. Single JSON document (e.g. ATIF)
-    if trimmed.starts_with('{')
+    // 1. Single JSON document or top-level JSON array (e.g. ATIF or message list)
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
     {
         redact_json_value(&mut val);
@@ -271,37 +271,64 @@ pub fn basic_redact(input: &str) -> String {
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
+    let normalized: String = key
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     matches!(
-        key.trim().to_ascii_lowercase().as_str(),
+        normalized.as_str(),
         "password"
             | "passwd"
-            | "pds_account_password"
-            | "postgres_password"
+            | "apppassword"
+            | "pdsaccountpassword"
+            | "postgrespassword"
             | "accessjwt"
-            | "access_jwt"
             | "refreshjwt"
-            | "refresh_jwt"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "client_secret"
-            | "api_key"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "authtoken"
+            | "sessiontoken"
+            | "clientsecret"
             | "apikey"
-            | "embed_api_key"
-            | "openai_api_key"
-            | "anthropic_api_key"
-            | "atlens_api_token"
-            | "atlens_api_tokens"
-            | "x-api-key"
-            | "x-auth-token"
+            | "embedapikey"
+            | "openaiapikey"
+            | "anthropicapikey"
+            | "atlensapitoken"
+            | "atlensapitokens"
+            | "xapikey"
+            | "xauthtoken"
             | "authorization"
-            | "proxy-authorization"
+            | "proxyauthorization"
             | "cookie"
-            | "set-cookie"
-            | "private_key"
-            | "secret_key"
-            | "aws_secret_access_key"
+            | "setcookie"
+            | "privatekey"
+            | "secretkey"
+            | "awssecretaccesskey"
     )
+}
+
+fn redact_all_strings(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            if !s.trim().is_empty() && !s.contains("[REDACTED") {
+                *s = "[REDACTED CREDENTIAL]".to_string();
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_all_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_all_strings(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn redact_json_value(val: &mut Value) {
@@ -316,12 +343,8 @@ fn redact_json_value(val: &mut Value) {
         }
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                if is_sensitive_json_key(k)
-                    && let Value::String(s) = v
-                {
-                    if !s.trim().is_empty() && !s.contains("[REDACTED") {
-                        *s = "[REDACTED CREDENTIAL]".to_string();
-                    }
+                if is_sensitive_json_key(k) {
+                    redact_all_strings(v);
                     continue;
                 }
                 redact_json_value(v);
@@ -338,7 +361,7 @@ fn is_base64url_segment(s: &str, min_len: usize) -> bool {
 }
 
 /// Detects standard 3-part signed JWTs (`eyJ<header>.eyJ<payload>.<sig>`), such as
-/// ATProto `accessJwt` / `refreshJwt` and OAuth bearer tokens.
+/// ATProto `accessJwt` / `refreshJwt` and OAuth bearer tokens, in linear O(N) time.
 fn contains_jwt(line: &str) -> bool {
     let mut rest = line;
     while let Some(pos) = rest.find("eyJ") {
@@ -360,7 +383,13 @@ fn contains_jwt(line: &str) -> bool {
         {
             return true;
         }
-        rest = &candidate_start[3..];
+        // Advance past the current dot-delimited segment (or entire non-JWT run) to avoid O(N^2) rescanning
+        let step = token
+            .find('.')
+            .map(|d| d + 1)
+            .unwrap_or(token_end)
+            .max(3);
+        rest = &candidate_start[step..];
     }
     false
 }
@@ -372,6 +401,9 @@ fn looks_like_secret_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     let lower_patterns = [
         "authorization: bearer ",
+        "authorization: basic ",
+        "authorization: dpop ",
+        "authorization: token ",
         "proxy-authorization:",
         "x-api-key:",
         "x-auth-token:",
@@ -397,6 +429,8 @@ fn looks_like_secret_line(line: &str) -> bool {
         "age-secret-key-1",
         "aws_secret_access_key",
         "pds_account_password=",
+        "postgres_password=",
+        "atlens_api_token=",
         "openai_api_key=",
         "anthropic_api_key=",
         "embed_api_key=",
@@ -445,8 +479,9 @@ fn looks_like_secret_line(line: &str) -> bool {
         "http://",
         "https://",
     ] {
-        if let Some(idx) = lower.find(scheme) {
-            let after = &lower[idx + scheme.len()..];
+        let mut search = lower.as_str();
+        while let Some(idx) = search.find(scheme) {
+            let after = &search[idx + scheme.len()..];
             let authority = after
                 .split(['/', '?', '#', ' ', '"', '\'', '\t', ')', ']', '>'])
                 .next()
@@ -456,6 +491,7 @@ fn looks_like_secret_line(line: &str) -> bool {
             {
                 return true;
             }
+            search = after;
         }
     }
     false
@@ -601,5 +637,38 @@ mod tests {
         assert!(!redacted_text.contains("hf_abcdefghijklmnopqrstuvwxyzABCD"));
         assert!(!redacted_text.contains("AGE-SECRET-KEY-1"));
         assert!(!redacted_text.contains("abcd-efgh-ijkl-mnop"));
+    }
+
+    #[test]
+    fn redacts_json_arrays_camelcase_keys_multi_urls_and_handles_long_eyj_linearly() {
+        let arr_json = serde_json::json!([
+            {
+                "role": "user",
+                "clientSecret": "my-oauth-client-secret",
+                "accessToken": "my-access-token",
+                "headers": {
+                    "set-cookie": ["sid=cookie_in_array_secret; HttpOnly"]
+                }
+            }
+        ])
+        .to_string();
+        let out_arr = basic_redact(&arr_json);
+        assert!(!out_arr.contains("my-oauth-client-secret"));
+        assert!(!out_arr.contains("my-access-token"));
+        assert!(!out_arr.contains("cookie_in_array_secret"));
+        // Verify JSON array syntax remains valid
+        assert!(serde_json::from_str::<Value>(&out_arr).unwrap().is_array());
+
+        let multi_url = "Fetched https://example.com/ok then pushed https://user:second_url_secret@git.example.com/repo";
+        assert!(!basic_redact(multi_url).contains("second_url_secret"));
+
+        let dpop_and_basic = "Authorization: DPoP dpop_proof_token\nAuthorization: Basic dXNlcjpwYXNz";
+        let out_auth = basic_redact(dpop_and_basic);
+        assert!(!out_auth.contains("dpop_proof_token"));
+        assert!(!out_auth.contains("dXNlcjpwYXNz"));
+
+        // Linear-time regression check on pathological repeated `eyJ` strings without JWT dots
+        let long_eyj = "eyJ".repeat(25_000);
+        assert!(!contains_jwt(&long_eyj));
     }
 }

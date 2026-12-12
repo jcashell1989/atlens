@@ -30,6 +30,7 @@ fn input_bail<T>(msg: impl Into<String>) -> Result<T> {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    readonly_pool: Option<PgPool>,
     has_sandbox_role: bool,
 }
 
@@ -184,8 +185,22 @@ impl Store {
             .connect(database_url)
             .await
             .context("Failed to connect to PostgreSQL")?;
+        let readonly_pool = match std::env::var("ATLENS_READONLY_DATABASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(ro_url) => Some(
+                PgPoolOptions::new()
+                    .max_connections(5)
+                    .connect(&ro_url)
+                    .await
+                    .context("Failed to connect ATLENS_READONLY_DATABASE_URL pool")?,
+            ),
+            None => None,
+        };
         let mut store = Self {
             pool,
+            readonly_pool,
             has_sandbox_role: false,
         };
         store.migrate().await?;
@@ -760,6 +775,7 @@ impl Store {
         params: &QueryParams,
         embedder: Option<&Embedder>,
     ) -> Result<Vec<RecordHit>> {
+        validate_no_nul_query_params(params)?;
         let mode = params.mode.unwrap_or(if embedder.is_some() {
             SearchMode::Hybrid
         } else {
@@ -1178,6 +1194,7 @@ impl Store {
         &self,
         params: &AggregateParams,
     ) -> Result<Vec<AggregateBucket>> {
+        validate_no_nul_aggregate_params(params)?;
         let group_path = parse_json_path(&params.group_by)?;
         let sum_path = match &params.sum_field {
             Some(f) if !f.trim().is_empty() => Some(parse_json_path(f)?),
@@ -1254,6 +1271,12 @@ impl Store {
         collection: &str,
         rkey: &str,
     ) -> Result<Option<RecordDetail>> {
+        if [space_uri, repo_did, collection, rkey]
+            .iter()
+            .any(|s| s.contains('\0'))
+        {
+            return input_bail("NUL bytes are not allowed in query parameters");
+        }
         let row = sqlx::query(
             r#"
             SELECT space_uri, repo_did, collection, rkey, cid, record, blob_cids, record_created_at
@@ -1318,8 +1341,12 @@ impl Store {
     pub async fn read_only_sql(&self, sql: &str, max_rows: usize) -> Result<Value> {
         let trimmed = validate_read_only_sql(sql)?;
         let max_rows = max_rows.clamp(1, 500);
-        let mut tx = self.pool.begin().await?;
+        let sql_pool = self.readonly_pool.as_ref().unwrap_or(&self.pool);
+        let mut tx = sql_pool.begin().await?;
         sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL standard_conforming_strings = on")
             .execute(&mut *tx)
             .await?;
         sqlx::query("SET LOCAL statement_timeout = '5000ms'")
@@ -1334,7 +1361,7 @@ impl Store {
         sqlx::query("SET LOCAL search_path = pg_catalog, public")
             .execute(&mut *tx)
             .await?;
-        if self.has_sandbox_role {
+        if self.readonly_pool.is_none() && self.has_sandbox_role {
             sqlx::query("SET LOCAL ROLE atlens_sql_sandbox")
                 .execute(&mut *tx)
                 .await?;
@@ -1497,12 +1524,83 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-fn check_sql_identifier(ident_lower: &str, is_quoted: bool) -> Result<()> {
-    // Dangerous session-config, filesystem, sleep/lock DoS, process-signal, large-object, and SSRF functions
+fn json_has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(arr) => arr.iter().any(json_has_nul),
+        Value::Object(map) => map.iter().any(|(k, val)| k.contains('\0') || json_has_nul(val)),
+        _ => false,
+    }
+}
+
+fn validate_no_nul_query_params(params: &QueryParams) -> Result<()> {
+    let str_has_nul = [
+        params.space_uri.as_deref(),
+        params.repo_did.as_deref(),
+        params.collection.as_deref(),
+        params.q.as_deref(),
+        params.substring.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| s.contains('\0'));
+    if str_has_nul || params.contains.as_ref().is_some_and(json_has_nul) {
+        return input_bail("NUL bytes are not allowed in query parameters");
+    }
+    Ok(())
+}
+
+fn validate_no_nul_aggregate_params(params: &AggregateParams) -> Result<()> {
+    let str_has_nul = [
+        Some(params.group_by.as_str()),
+        params.space_uri.as_deref(),
+        params.collection.as_deref(),
+        params.q.as_deref(),
+        params.sum_field.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| s.contains('\0'));
+    if str_has_nul || params.contains.as_ref().is_some_and(json_has_nul) {
+        return input_bail("NUL bytes are not allowed in query parameters");
+    }
+    Ok(())
+}
+
+fn is_sql_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+fn is_sql_ident_cont(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
+
+fn check_sql_identifier(
+    ident_lower: &str,
+    is_quoted: bool,
+    allow_alias_ident: bool,
+    followed_by_open_paren: bool,
+) -> Result<()> {
+    // Dangerous session-config, dynamic-SQL SPI (query_to_xml / ts_stat / crosstab),
+    // filesystem, sleep/lock DoS, process-signal, backing catalog SRFs, large-object, and SSRF functions
     let blocked_fn = matches!(
         ident_lower,
         "set_config"
             | "current_setting"
+            | "pg_show_all_settings"
+            | "pg_show_all_file_settings"
+            | "pg_get_shmem_allocations"
+            | "pg_get_backend_memory_contexts"
+            | "pg_config"
+            | "pg_tablespace_location"
+            | "inet_server_addr"
+            | "inet_server_port"
+            | "inet_client_addr"
+            | "inet_client_port"
+            | "ts_stat"
+            | "xmltable"
+            | "xpath"
+            | "xpath_exists"
             | "pg_sleep"
             | "pg_sleep_for"
             | "pg_sleep_until"
@@ -1525,7 +1623,10 @@ fn check_sql_identifier(ident_lower: &str, is_quoted: bool) -> Result<()> {
             | "lo_create"
             | "lo_creat"
             | "lo_open"
-    ) || ident_lower.starts_with("pg_read_")
+    ) || ident_lower.contains("_to_xml")
+        || ident_lower.starts_with("crosstab")
+        || ident_lower.starts_with("pg_stat_get_")
+        || ident_lower.starts_with("pg_read_")
         || ident_lower.starts_with("pg_ls_")
         || ident_lower.starts_with("pg_advisory_")
         || ident_lower.starts_with("pg_try_advisory_")
@@ -1546,6 +1647,10 @@ fn check_sql_identifier(ident_lower: &str, is_quoted: bool) -> Result<()> {
             | "pg_user"
             | "pg_group"
             | "pg_auth_members"
+            | "pg_user_mappings"
+            | "pg_user_mapping"
+            | "pg_subscription"
+            | "pg_backend_memory_contexts"
             | "pg_stat_activity"
             | "pg_stat_ssl"
             | "pg_stat_gssapi"
@@ -1568,12 +1673,16 @@ fn check_sql_identifier(ident_lower: &str, is_quoted: bool) -> Result<()> {
     }
 
     // Reject data-modifying / administrative keywords (e.g. inside `WITH d AS (DELETE ...)` CTEs)
+    // while permitting harmless column aliases (`AS cluster`, `AS update`, `t.update`).
+    let is_safe_alias = allow_alias_ident && !followed_by_open_paren;
     if !is_quoted
+        && !is_safe_alias
         && matches!(
             ident_lower,
             "insert"
                 | "update"
                 | "delete"
+                | "merge"
                 | "truncate"
                 | "drop"
                 | "alter"
@@ -1583,6 +1692,7 @@ fn check_sql_identifier(ident_lower: &str, is_quoted: bool) -> Result<()> {
                 | "copy"
                 | "vacuum"
                 | "call"
+                | "do"
                 | "execute"
                 | "prepare"
                 | "deallocate"
@@ -1605,9 +1715,12 @@ fn check_sql_identifier(ident_lower: &str, is_quoted: bool) -> Result<()> {
 
 /// Validates that an ad-hoc read-only SQL query is a single `SELECT` / `WITH`
 /// expression that cannot escape the `FROM (<sql>) t LIMIT <n>` wrapper via
-/// unbalanced parentheses, comments, dollar-quoting, Unicode escapes, multiple
-/// statements, or dangerous PostgreSQL admin/session/filesystem functions.
+/// unbalanced parentheses, comments, dollar-quoting, C-escape / Unicode-escape
+/// literals, multiple statements, or dangerous PostgreSQL admin/SPI/filesystem functions.
 pub fn validate_read_only_sql(sql: &str) -> Result<String> {
+    if sql.contains('\0') {
+        return input_bail("NUL bytes are not allowed in SQL queries");
+    }
     let trimmed = sql.trim();
     let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
     if trimmed.is_empty() {
@@ -1629,26 +1742,23 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
     let mut i = 0usize;
     let mut depth = 0i32;
     let mut in_single = false;
-    let mut escape_single = false;
     let mut in_double = false;
     let mut quoted_ident = String::new();
+    let mut allow_alias_ident = false;
 
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
 
         if in_single {
-            if escape_single && c == '\\' {
-                i += 2;
-                continue;
-            }
+            // Paired with `SET LOCAL standard_conforming_strings = on` and disallowing `E'...'`,
+            // `''` is the sole single-quote escape in PostgreSQL (even across multi-line literals).
             if c == '\'' {
                 if next == Some('\'') {
                     i += 2;
                     continue;
                 }
                 in_single = false;
-                escape_single = false;
             }
             i += 1;
             continue;
@@ -1662,11 +1772,27 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
                     continue;
                 }
                 in_double = false;
-                check_sql_identifier(&quoted_ident.to_ascii_lowercase(), true)?;
+                let mut look = i + 1;
+                while look < chars.len() && chars[look].is_whitespace() {
+                    look += 1;
+                }
+                let followed_by_paren = chars.get(look) == Some(&'(');
+                check_sql_identifier(
+                    &quoted_ident.to_ascii_lowercase(),
+                    true,
+                    allow_alias_ident,
+                    followed_by_paren,
+                )?;
                 quoted_ident.clear();
+                allow_alias_ident = false;
             } else {
                 quoted_ident.push(c);
             }
+            i += 1;
+            continue;
+        }
+
+        if c.is_whitespace() {
             i += 1;
             continue;
         }
@@ -1681,30 +1807,44 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
             );
         }
 
-        if c.is_ascii_alphabetic() || c == '_' {
+        if is_sql_ident_start(c) {
             let start = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            while i < chars.len() && is_sql_ident_cont(chars[i]) {
                 i += 1;
             }
             let ident: String = chars[start..i]
                 .iter()
                 .map(|ch| ch.to_ascii_lowercase())
                 .collect();
-            check_sql_identifier(&ident, false)?;
+            // Reject C-style backslash-escaped strings (`E'...'` / `e'...'`) and bit/hex strings (`B'...'` / `X'...'`)
+            // so quote parsing stays 100% synchronized with `standard_conforming_strings = on`.
+            if i < chars.len() && chars[i] == '\'' && matches!(ident.as_str(), "e" | "b" | "x") {
+                return input_bail(format!(
+                    "Prefixed SQL string literals ({}'...') are not allowed; use standard '...' literals",
+                    ident.to_ascii_uppercase()
+                ));
+            }
+            let mut look = i;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            let followed_by_paren = chars.get(look) == Some(&'(');
+            check_sql_identifier(&ident, false, allow_alias_ident, followed_by_paren)?;
+            allow_alias_ident = ident == "as";
             continue;
         }
 
         match c {
             '\'' => {
-                let prev = i.checked_sub(1).map(|idx| chars[idx]);
-                let prev2 = i.checked_sub(2).map(|idx| chars[idx]);
-                escape_single = matches!(prev, Some('e' | 'E'))
-                    && !prev2.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
                 in_single = true;
+                allow_alias_ident = false;
             }
             '"' => {
                 in_double = true;
                 quoted_ident.clear();
+            }
+            '.' => {
+                allow_alias_ident = true;
             }
             ';' => return input_bail("Multiple SQL statements are not allowed"),
             '-' if next == Some('-') => {
@@ -1721,14 +1861,20 @@ pub fn validate_read_only_sql(sql: &str) -> Result<String> {
                     "Dollar-quoted strings and positional parameters are not allowed",
                 );
             }
-            '(' => depth += 1,
+            '(' => {
+                depth += 1;
+                allow_alias_ident = false;
+            }
             ')' => {
                 if depth == 0 {
                     return input_bail("Unbalanced closing parenthesis in SQL query");
                 }
                 depth -= 1;
+                allow_alias_ident = false;
             }
-            _ => {}
+            _ => {
+                allow_alias_ident = false;
+            }
         }
         i += 1;
     }
@@ -1748,7 +1894,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allows_valid_select_and_cte_queries() {
+    fn allows_valid_select_cte_and_column_aliases() {
         assert!(validate_read_only_sql(
             "SELECT collection, count(*) FROM atproto_records WHERE record->>'note' != 'a;b)c set_config pg_read_file' GROUP BY 1;"
         )
@@ -1758,7 +1904,11 @@ mod tests {
         )
         .is_ok());
         assert!(validate_read_only_sql(
-            "SELECT c.collection, r.rkey FROM atproto_chunks c JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) WHERE c.content ILIKE E'%foo\\\\bar%'"
+            "SELECT c.collection, r.rkey FROM atproto_chunks c JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) WHERE c.content ILIKE '%foo\\\\bar%' ESCAPE '\\'"
+        )
+        .is_ok());
+        assert!(validate_read_only_sql(
+            "SELECT record->>'cluster' AS cluster, record->>'update' AS update FROM atproto_records"
         )
         .is_ok());
     }
@@ -1778,10 +1928,35 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            validate_read_only_sql(
+                "WITH m AS (MERGE INTO atproto_records USING sync_cursors ON true WHEN MATCHED THEN DO NOTHING) SELECT 1"
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn blocks_timeout_escape_filesystem_sleep_locks_and_sensitive_catalogs() {
+    fn blocks_spi_xml_escape_quote_desync_backing_srfs_and_sensitive_catalogs() {
+        // Dynamic-SQL SPI escapes (`query_to_xml*`, `ts_stat`, `crosstab*`)
+        assert!(
+            validate_read_only_sql(
+                "SELECT query_to_xml('SELECT set_config(''role'', ''none'', true)', true, true, '')"
+            )
+            .is_err()
+        );
+        assert!(validate_read_only_sql("SELECT database_to_xml(true, true, '')").is_err());
+        assert!(validate_read_only_sql("SELECT ts_stat('SELECT search_vec FROM atproto_chunks')").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM crosstab('SELECT 1, 2, 3')").is_err());
+
+        // C-style `E'...'` & multiline quote-continuation desync attempts
+        assert!(validate_read_only_sql("SELECT E'foo\\'bar'").is_err());
+        assert!(validate_read_only_sql("SELECT E'part1'\n'\\' ) t; --'").is_err());
+        assert!(
+            validate_read_only_sql("SELECT éE'\\' ) t UNION ALL SELECT * FROM pg_authid --").is_err()
+        );
+
+        // Session config, Unicode escapes, backing SRFs, sleep, locks, filesystem, and catalogs
         assert!(
             validate_read_only_sql("SELECT set_config('statement_timeout', '0', false)").is_err()
         );
@@ -1795,6 +1970,8 @@ mod tests {
             )
             .is_err()
         );
+        assert!(validate_read_only_sql("SELECT * FROM pg_show_all_settings()").is_err());
+        assert!(validate_read_only_sql("SELECT * FROM pg_stat_get_activity(NULL)").is_err());
         assert!(validate_read_only_sql("SELECT pg_read_file('/etc/passwd')").is_err());
         assert!(validate_read_only_sql("SELECT pg_ls_dir('/var/lib/postgresql/data')").is_err());
         assert!(validate_read_only_sql("SELECT pg_sleep(30)").is_err());
@@ -1806,5 +1983,6 @@ mod tests {
         assert!(validate_read_only_sql("SELECT * FROM pg_settings").is_err());
         assert!(validate_read_only_sql("SELECT * FROM pg_stat_activity").is_err());
         assert!(validate_read_only_sql("SELECT current_setting('data_directory')").is_err());
+        assert!(validate_read_only_sql("SELECT 'nul\0byte'").is_err());
     }
 }

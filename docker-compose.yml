@@ -25,7 +25,8 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-atlens}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-atlens}
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-atlens}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-atlens}}
+      ATLENS_READONLY_DATABASE_URL: ${ATLENS_READONLY_DATABASE_URL:-}
       PDS_URL: ${PDS_URL:?Set PDS_URL in .env}
       PDS_ACCOUNT_HANDLE: ${PDS_ACCOUNT_HANDLE:?Set PDS_ACCOUNT_HANDLE in .env}
       PDS_ACCOUNT_PASSWORD: ${PDS_ACCOUNT_PASSWORD:?Set PDS_ACCOUNT_PASSWORD in .env}
