@@ -130,6 +130,12 @@ pub struct DescribeRepoResponse {
     pub collections: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct LatestCommitResponse {
+    pub cid: String,
+    pub rev: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ErrorBody {
     error: Option<String>,
@@ -623,6 +629,30 @@ impl PdsClient {
             bail!("space.getBlob failed ({status}): {msg}");
         }
         Ok(bytes.map(|b| (mime, b)))
+    }
+
+    pub async fn get_latest_commit(&self, did: &str) -> Result<Option<LatestCommitResponse>> {
+        let url = self.endpoint("com.atproto.sync.getLatestCommit", &[("did", did)])?;
+        let resp = self.http.get(url).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if is_xrpc_not_supported(status, &text) {
+            warn!(
+                %status,
+                "PDS does not expose com.atproto.sync.getLatestCommit; falling back to collection listing"
+            );
+            return Ok(None);
+        }
+        if !status.is_success() {
+            bail!("sync.getLatestCommit failed ({status}): {text}");
+        }
+        let parsed: LatestCommitResponse = serde_json::from_str(&text)
+            .context("Failed to parse sync.getLatestCommit response")?;
+        if parsed.rev.trim().is_empty() {
+            warn!("sync.getLatestCommit returned empty rev; falling back to collection listing");
+            return Ok(None);
+        }
+        Ok(Some(parsed))
     }
 
     pub async fn describe_public_repo(&self, repo: &str) -> Result<DescribeRepoResponse> {

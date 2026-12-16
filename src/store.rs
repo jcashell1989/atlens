@@ -181,6 +181,14 @@ pub struct EmbedReport {
     pub hnsw_index: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UpsertRecordOutcome {
+    pub blob_refs: Vec<crate::extract::BlobRef>,
+    /// `true` if the row was inserted, updated, or un-tombstoned; `false` if short-circuited
+    /// because an active row with the exact same `cid` already existed.
+    pub mutated: bool,
+}
+
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
@@ -244,10 +252,39 @@ impl Store {
         cid: &str,
         rev: Option<&str>,
         record: &Value,
-    ) -> Result<Vec<crate::extract::BlobRef>> {
+    ) -> Result<UpsertRecordOutcome> {
         let clean_record = sanitize_json_nuls(record);
-        let search_text = extract_search_text(clean_record.as_ref());
         let blob_refs = extract_blob_refs(clean_record.as_ref());
+
+        // Short-circuit unchanged active records to avoid redundant JSONB rewrites,
+        // `indexed_at` churn, and chunk replacement transactions on resyncs.
+        let existing = sqlx::query(
+            r#"
+            SELECT cid, deleted_at IS NULL AS is_active
+            FROM atproto_records
+            WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .fetch_optional(&self.pool)
+        .await
+        .context("Failed to check existing record CID")?;
+
+        if let Some(row) = existing {
+            let existing_cid: String = row.get("cid");
+            let is_active: bool = row.get("is_active");
+            if is_active && existing_cid == cid {
+                return Ok(UpsertRecordOutcome {
+                    blob_refs,
+                    mutated: false,
+                });
+            }
+        }
+
+        let search_text = extract_search_text(clean_record.as_ref());
         let blob_cids: Vec<String> = blob_refs.iter().map(|b| b.cid.clone()).collect();
         let created_at = extract_created_at(clean_record.as_ref());
 
@@ -320,7 +357,32 @@ impl Store {
         .await?;
 
         tx.commit().await?;
-        Ok(blob_refs)
+        Ok(UpsertRecordOutcome {
+            blob_refs,
+            mutated: true,
+        })
+    }
+
+    pub async fn list_active_record_keys(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT collection, rkey
+            FROM atproto_records
+            WHERE space_uri = $1 AND repo_did = $2 AND deleted_at IS NULL
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("collection"), r.get("rkey")))
+            .collect())
     }
 
     pub async fn tombstone_record(
@@ -330,12 +392,13 @@ impl Store {
         collection: &str,
         rkey: &str,
         rev: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        let res = sqlx::query(
             r#"
             UPDATE atproto_records
             SET deleted_at = now(), rev = COALESCE($5, rev), indexed_at = now()
             WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4
+              AND deleted_at IS NULL
             "#,
         )
         .bind(space_uri)
@@ -355,7 +418,7 @@ impl Store {
         .bind(rkey)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn blob_exists(&self, space_uri: &str, repo_did: &str, cid: &str) -> Result<bool> {
