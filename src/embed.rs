@@ -1,4 +1,4 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -15,6 +15,7 @@ pub struct Embedder {
     pub model: String,
     api_key: Option<String>,
     query_timeout: Duration,
+    dimensions: Option<usize>,
 }
 
 impl fmt::Debug for Embedder {
@@ -24,6 +25,7 @@ impl fmt::Debug for Embedder {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("query_timeout", &self.query_timeout)
+            .field("dimensions", &self.dimensions)
             .finish()
     }
 }
@@ -32,6 +34,8 @@ impl fmt::Debug for Embedder {
 struct EmbedRequest<'a> {
     model: &'a str,
     input: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dimensions: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +67,10 @@ impl Embedder {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS);
+        let dimensions = std::env::var("EMBED_DIMENSIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0);
         let api_key = api_key.filter(|k| !k.trim().is_empty());
         Ok(Self {
             http,
@@ -70,7 +78,13 @@ impl Embedder {
             model: model.to_string(),
             api_key,
             query_timeout: Duration::from_secs(query_timeout_secs),
+            dimensions,
         })
+    }
+
+    pub fn with_dimensions(mut self, dimensions: Option<usize>) -> Self {
+        self.dimensions = dimensions.filter(|&d| d > 0);
+        self
     }
 
     pub async fn embed_batch_with_timeout(
@@ -88,6 +102,7 @@ impl Embedder {
             .json(&EmbedRequest {
                 model: &self.model,
                 input: inputs,
+                dimensions: self.dimensions,
             });
         if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
             req = req.header("authorization", format!("Bearer {key}"));
@@ -141,16 +156,54 @@ impl Embedder {
     }
 }
 
-/// Format a float slice as a pgvector text literal (`[0.123,-0.456,...]`).
+/// Format a float slice as a pgvector text literal (`[0.123,-0.456,...]`)
+/// preserving full `f32` precision (no truncation of small magnitudes).
 pub fn to_pgvector_literal(vec: &[f32]) -> String {
-    let mut s = String::with_capacity(vec.len() * 10 + 2);
+    let mut s = String::with_capacity(vec.len() * 12 + 2);
     s.push('[');
     for (i, v) in vec.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format!("{v:.6}"));
+        let _ = write!(s, "{v}");
     }
     s.push(']');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_pgvector_literal_at_full_f32_precision() {
+        let vec = [1.2345679e-7_f32, -0.5_f32, 0.0_f32, 1.0_f32];
+        let lit = to_pgvector_literal(&vec);
+        assert!(lit.starts_with('[') && lit.ends_with(']'));
+        let parsed: Vec<f32> = lit[1..lit.len() - 1]
+            .split(',')
+            .map(|p| p.parse::<f32>().unwrap())
+            .collect();
+        assert_eq!(parsed, vec);
+    }
+
+    #[test]
+    fn embed_request_omits_or_includes_matryoshka_dimensions() {
+        let inputs = vec!["hello".to_string()];
+        let without = serde_json::to_value(EmbedRequest {
+            model: "m",
+            input: &inputs,
+            dimensions: None,
+        })
+        .unwrap();
+        assert!(without.get("dimensions").is_none());
+
+        let with = serde_json::to_value(EmbedRequest {
+            model: "m",
+            input: &inputs,
+            dimensions: Some(1024),
+        })
+        .unwrap();
+        assert_eq!(with["dimensions"], 1024);
+    }
 }

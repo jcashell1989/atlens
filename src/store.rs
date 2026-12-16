@@ -700,7 +700,7 @@ impl Store {
     }
 
     /// Embeds chunks that lack an embedding for `embedder.model` in batches and
-    /// creates a partial HNSW index for the resulting vector dimensionality.
+    /// creates a partial HNSW index (`vector` for <=2000 dims, `halfvec` for 2001..=4000 dims).
     pub async fn embed_pending_chunks(
         &self,
         embedder: &Embedder,
@@ -724,30 +724,61 @@ impl Store {
                 .map(|r| r.min(super_batch))
                 .unwrap_or(super_batch) as i64;
 
-            let sql = if lead_only {
+            // Phase 1: fetch unembedded chunks via partial index `idx_atproto_chunks_unembedded`
+            let unembedded_sql = if lead_only {
                 r#"
                 SELECT space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content
                 FROM atproto_chunks
-                WHERE (embedding IS NULL OR embedding_model IS DISTINCT FROM $1)
+                WHERE embedding IS NULL
                   AND blob_cid = '' AND chunk_index = 0
                 ORDER BY created_at DESC
-                LIMIT $2
+                LIMIT $1
                 "#
             } else {
                 r#"
                 SELECT space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content
                 FROM atproto_chunks
-                WHERE embedding IS NULL OR embedding_model IS DISTINCT FROM $1
+                WHERE embedding IS NULL
                 ORDER BY (blob_cid <> '') ASC, chunk_index ASC, created_at DESC
-                LIMIT $2
+                LIMIT $1
                 "#
             };
-
-            let rows = sqlx::query(sql)
-                .bind(&embedder.model)
+            let mut rows = sqlx::query(unembedded_sql)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
                 .await?;
+
+            // Phase 2: if capacity remains, fetch chunks embedded with a different model via
+            // `idx_atproto_chunks_embedding_model` using range predicates (`<`, `>`, `IS NULL`)
+            let needed_more = fetch_limit.saturating_sub(rows.len() as i64);
+            if needed_more > 0 {
+                let stale_model_sql = if lead_only {
+                    r#"
+                    SELECT space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content
+                    FROM atproto_chunks
+                    WHERE embedding IS NOT NULL
+                      AND (embedding_model < $1 OR embedding_model > $1 OR embedding_model IS NULL)
+                      AND blob_cid = '' AND chunk_index = 0
+                    ORDER BY created_at DESC
+                    LIMIT $2
+                    "#
+                } else {
+                    r#"
+                    SELECT space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content
+                    FROM atproto_chunks
+                    WHERE embedding IS NOT NULL
+                      AND (embedding_model < $1 OR embedding_model > $1 OR embedding_model IS NULL)
+                    ORDER BY (blob_cid <> '') ASC, chunk_index ASC, created_at DESC
+                    LIMIT $2
+                    "#
+                };
+                let stale_rows = sqlx::query(stale_model_sql)
+                    .bind(&embedder.model)
+                    .bind(needed_more)
+                    .fetch_all(&self.pool)
+                    .await?;
+                rows.extend(stale_rows);
+            }
 
             if rows.is_empty() {
                 break;
@@ -785,9 +816,29 @@ impl Store {
                 });
             }
 
-            let mut tx = self.pool.begin().await?;
+            // Commit each successful batch independently so one failed HTTP batch never
+            // discards already-computed sibling batches.
+            let mut first_err: Option<anyhow::Error> = None;
             while let Some(joined) = set.join_next().await {
-                let (group, vectors) = joined??;
+                let batch_res = match joined {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "Embedding batch failed; preserving sibling batches");
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(error = %join_err, "Embedding worker task panicked");
+                        if first_err.is_none() {
+                            first_err = Some(anyhow::Error::new(join_err));
+                        }
+                        continue;
+                    }
+                };
+                let (group, vectors) = batch_res;
+                let mut tx = self.pool.begin().await?;
                 for (item, vec) in group.into_iter().zip(vectors.into_iter()) {
                     let dims = vec.len();
                     detected_dims = Some(dims);
@@ -813,16 +864,15 @@ impl Store {
                     .await?;
                     total_embedded += 1;
                 }
+                tx.commit().await?;
             }
-            tx.commit().await?;
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
 
         let hnsw_index = if let Some(dims) = detected_dims {
-            if dims > 0 && dims <= 2000 {
-                let idx_name = format!("idx_atproto_chunks_hnsw_{dims}");
-                let ddl = format!(
-                    "CREATE INDEX IF NOT EXISTS {idx_name} ON atproto_chunks USING hnsw ((embedding::vector({dims})) vector_cosine_ops) WHERE embedding_dims = {dims}"
-                );
+            if let Some((idx_name, ddl)) = hnsw_index_ddl(dims) {
                 sqlx::query(&ddl).execute(&self.pool).await?;
                 Some(idx_name)
             } else {
@@ -1225,11 +1275,23 @@ impl Store {
         q_str: &str,
         embedder: &Embedder,
     ) -> Result<Vec<RecordHit>> {
-        let limit = params.limit.unwrap_or(25).clamp(1, 200);
-        let offset = params.offset.unwrap_or(0).max(0);
+        let limit = params.limit.unwrap_or(25).clamp(1, 200) as usize;
+        let offset = params.offset.unwrap_or(0).max(0) as usize;
         let search_blobs = params.search_blobs.unwrap_or(true);
         let q_vec = embedder.embed_one(q_str).await?;
-        let dims = q_vec.len() as i32;
+        let dims = q_vec.len();
+        if dims == 0 || q_vec.iter().all(|&v| v == 0.0) {
+            return Ok(Vec::new());
+        }
+        // Extra cushion absorbs minor distance inversions under `relaxed_order` iterative scan.
+        const RELAXED_ORDER_CUSHION: usize = 16;
+        let window = limit.saturating_add(offset);
+        let target_unique = window.saturating_add(RELAXED_ORDER_CUSHION);
+        let max_chunks_scanned = window.saturating_mul(64).clamp(2_000, 10_000);
+        if offset >= max_chunks_scanned {
+            return Ok(Vec::new());
+        }
+        let cast_type = pgvector_cast_type(dims);
         let vec_lit = to_pgvector_literal(&q_vec);
 
         let sub = params
@@ -1237,122 +1299,135 @@ impl Store {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let has_record_filters = params.space_uri.is_some()
-            || params.repo_did.is_some()
-            || params.collection.is_some()
-            || params.contains.is_some()
-            || params.since.is_some()
-            || params.until.is_some()
-            || sub.is_some();
 
-        // When no selective record-level filters are active, scan the partial HNSW index
-        // directly via a two-step CTE (`ORDER BY embedding <=> $1 LIMIT oversample` first,
-        // then `DISTINCT ON` per record). Embedding literal `{dims}` lets Postgres prove
-        // the partial HNSW predicate `WHERE embedding_dims = {dims}` at plan time.
-        let mut qb = if !has_record_filters {
-            let oversample = ((limit + offset) * 6).clamp(80, 400);
-            let mut qb = QueryBuilder::new(&format!(
-                "WITH ann AS (SELECT c.space_uri, c.repo_did, c.collection, c.rkey, c.blob_cid, c.chunk_index, c.content, \
-                 (1.0 - (c.embedding::vector({dims}) <=> "
-            ));
-            qb.push_bind(vec_lit.clone());
-            qb.push(&format!(
-                "::vector({dims})))::real AS sim \
-                 FROM atproto_chunks c \
-                 WHERE c.embedding_dims = {dims} AND c.embedding_model = "
-            ));
-            qb.push_bind(&embedder.model);
-            if !search_blobs {
-                qb.push(" AND c.blob_cid = ''");
-            }
-            qb.push(&format!(
-                " ORDER BY c.embedding::vector({dims}) <=> "
-            ));
-            qb.push_bind(vec_lit);
-            qb.push(&format!("::vector({dims}) ASC LIMIT "));
-            qb.push_bind(oversample);
-            qb.push(
-                "), best_chunks AS (SELECT DISTINCT ON (a.space_uri, a.repo_did, a.collection, a.rkey) \
-                 a.space_uri, a.repo_did, a.collection, a.rkey, a.blob_cid, a.chunk_index, a.content, a.sim \
-                 FROM ann a JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
-                 WHERE r.deleted_at IS NULL \
-                 ORDER BY a.space_uri, a.repo_did, a.collection, a.rkey, a.sim DESC) \
-                 SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, \
-                        r.record_created_at, r.indexed_at, bc.sim, NULLIF(bc.blob_cid, '') AS matched_blob_cid, \
-                        bc.chunk_index AS matched_chunk_index, LEFT(bc.content, 280) AS snippet \
-                 FROM best_chunks bc JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
-                 ORDER BY bc.sim DESC LIMIT ",
-            );
-            qb.push_bind(limit);
-            qb.push(" OFFSET ");
-            qb.push_bind(offset);
-            qb
+        let mut tx = self.pool.begin().await?;
+        // Enable pgvector 0.8+ iterative HNSW scans when available so filtered queries and
+        // per-record deduplicated pagination stream directly from the HNSW index without
+        // fixed-cap chunk oversample starvation.
+        let _ = sqlx::query("SAVEPOINT atlens_hnsw_iter")
+            .execute(&mut *tx)
+            .await;
+        if sqlx::query("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        {
+            let _ = sqlx::query("RELEASE SAVEPOINT atlens_hnsw_iter")
+                .execute(&mut *tx)
+                .await;
         } else {
-            let mut qb = QueryBuilder::new(&format!(
-                "WITH best_chunks AS (SELECT DISTINCT ON (c.space_uri, c.repo_did, c.collection, c.rkey) \
-                 c.space_uri, c.repo_did, c.collection, c.rkey, c.blob_cid, c.chunk_index, c.content, \
-                 (1.0 - (c.embedding::vector({dims}) <=> "
-            ));
-            qb.push_bind(vec_lit.clone());
-            qb.push(&format!(
-                "::vector({dims})))::real AS sim \
-                 FROM atproto_chunks c JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
-                 WHERE r.deleted_at IS NULL AND c.embedding_dims = {dims} AND c.embedding_model = "
-            ));
-            qb.push_bind(&embedder.model);
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT atlens_hnsw_iter")
+                .execute(&mut *tx)
+                .await;
+        }
 
-            if !search_blobs {
-                qb.push(" AND c.blob_cid = ''");
+        // Stream chunks in HNSW cosine-distance order through a server-side cursor and
+        // deduplicate per record in Rust. Embedding literal `{dims}` lets Postgres prove
+        // the partial HNSW index predicate `WHERE embedding_dims = {dims}` at plan time.
+        let mut qb = QueryBuilder::new(format!(
+            "DECLARE atlens_vec_cur NO SCROLL CURSOR FOR \
+             SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, \
+                    r.record_created_at, r.indexed_at, \
+                    (1.0 - (c.embedding::{cast_type} <=> "
+        ));
+        qb.push_bind(vec_lit.clone());
+        qb.push(format!(
+            "::{cast_type}))::real AS sim, \
+             NULLIF(c.blob_cid, '') AS matched_blob_cid, \
+             c.chunk_index AS matched_chunk_index, \
+             LEFT(c.content, 280) AS snippet \
+             FROM atproto_chunks c \
+             JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
+             WHERE r.deleted_at IS NULL AND c.embedding IS NOT NULL AND c.embedding_dims = {dims} AND c.embedding_model = "
+        ));
+        qb.push_bind(&embedder.model);
+
+        if !search_blobs {
+            qb.push(" AND c.blob_cid = ''");
+        }
+        push_record_filters(&mut qb, params);
+        if let Some(sub_str) = sub {
+            let pattern = format!("%{}%", escape_like(sub_str));
+            qb.push(" AND c.content ILIKE ");
+            qb.push_bind(pattern);
+            qb.push(" ESCAPE '\\'");
+        }
+
+        qb.push(format!(" ORDER BY c.embedding::{cast_type} <=> "));
+        qb.push_bind(vec_lit);
+        qb.push(format!("::{cast_type} ASC"));
+
+        qb.build().execute(&mut *tx).await?;
+
+        let mut chunks_scanned = 0usize;
+
+        type Key = (String, String, String, String);
+        let mut by_record: HashMap<Key, (f32, RecordHit)> = HashMap::new();
+
+        while by_record.len() < target_unique && chunks_scanned < max_chunks_scanned {
+            let batch = sqlx::query("FETCH 64 FROM atlens_vec_cur")
+                .fetch_all(&mut *tx)
+                .await?;
+            if batch.is_empty() {
+                break;
             }
-            push_record_filters(&mut qb, params);
-            if let Some(sub_str) = sub {
-                let pattern = format!("%{}%", escape_like(sub_str));
-                qb.push(" AND c.content ILIKE ");
-                qb.push_bind(pattern);
-                qb.push(" ESCAPE '\\'");
-            }
+            chunks_scanned += batch.len();
 
-            qb.push(&format!(
-                " ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, c.embedding::vector({dims}) <=> "
-            ));
-            qb.push_bind(vec_lit);
-            qb.push(&format!(
-                "::vector({dims}) ASC) \
-                 SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, \
-                        r.record_created_at, r.indexed_at, bc.sim, NULLIF(bc.blob_cid, '') AS matched_blob_cid, \
-                        bc.chunk_index AS matched_chunk_index, LEFT(bc.content, 280) AS snippet \
-                 FROM best_chunks bc JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) \
-                 ORDER BY bc.sim DESC LIMIT "
-            ));
-            qb.push_bind(limit);
-            qb.push(" OFFSET ");
-            qb.push_bind(offset);
-            qb
-        };
-
-        let rows = qb.build().fetch_all(&self.pool).await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let sim: f32 = r.get("sim");
-                RecordHit {
-                    space_uri: r.get("space_uri"),
-                    repo_did: r.get("repo_did"),
-                    collection: r.get("collection"),
-                    rkey: r.get("rkey"),
-                    cid: r.get("cid"),
-                    record: r.get("record"),
-                    blob_cids: r.get("blob_cids"),
-                    record_created_at: r.get("record_created_at"),
-                    indexed_at: r.get("indexed_at"),
-                    rank: Some(sim),
-                    fts_rank: None,
-                    vector_similarity: Some(sim),
-                    snippet: r.get("snippet"),
-                    matched_blob_cid: r.get("matched_blob_cid"),
-                    matched_chunk_index: r.get("matched_chunk_index"),
+            for r in batch {
+                let Some(sim) = r.get::<Option<f32>, _>("sim").filter(|s| s.is_finite()) else {
+                    continue;
+                };
+                let space_uri: String = r.get("space_uri");
+                let repo_did: String = r.get("repo_did");
+                let collection: String = r.get("collection");
+                let rkey: String = r.get("rkey");
+                let key = (
+                    space_uri.clone(),
+                    repo_did.clone(),
+                    collection.clone(),
+                    rkey.clone(),
+                );
+                let replace = by_record
+                    .get(&key)
+                    .is_none_or(|(existing_sim, _)| sim > *existing_sim);
+                if replace {
+                    by_record.insert(
+                        key,
+                        (
+                            sim,
+                            RecordHit {
+                                space_uri,
+                                repo_did,
+                                collection,
+                                rkey,
+                                cid: r.get("cid"),
+                                record: r.get("record"),
+                                blob_cids: r.get("blob_cids"),
+                                record_created_at: r.get("record_created_at"),
+                                indexed_at: r.get("indexed_at"),
+                                rank: Some(sim),
+                                fts_rank: None,
+                                vector_similarity: Some(sim),
+                                snippet: r.get("snippet"),
+                                matched_blob_cid: r.get("matched_blob_cid"),
+                                matched_chunk_index: r.get("matched_chunk_index"),
+                            },
+                        ),
+                    );
                 }
-            })
+            }
+        }
+
+        let _ = sqlx::query("CLOSE atlens_vec_cur").execute(&mut *tx).await;
+        let _ = tx.rollback().await;
+
+        let mut items: Vec<(f32, RecordHit)> = by_record.into_values().collect();
+        items.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, hit)| hit)
             .collect())
     }
 
@@ -1364,7 +1439,10 @@ impl Store {
     ) -> Result<Vec<RecordHit>> {
         let limit = params.limit.unwrap_or(25).clamp(1, 200) as usize;
         let offset = params.offset.unwrap_or(0).max(0) as usize;
-        let candidate_k = ((limit + offset) * 4).clamp(40, 200) as i64;
+        let candidate_k = limit
+            .saturating_add(offset)
+            .saturating_mul(4)
+            .clamp(40, 200) as i64;
 
         let mut fts_params = params.clone();
         fts_params.mode = Some(SearchMode::Fts);
@@ -1754,6 +1832,34 @@ fn parse_json_path(path: &str) -> Result<Vec<String>> {
         }
     }
     Ok(parts)
+}
+
+fn pgvector_cast_type(dims: usize) -> String {
+    if dims > 2000 && dims <= 4000 {
+        format!("halfvec({dims})")
+    } else if dims > 0 && dims <= 2000 {
+        format!("vector({dims})")
+    } else {
+        "vector".to_string()
+    }
+}
+
+fn hnsw_index_ddl(dims: usize) -> Option<(String, String)> {
+    if (1..=2000).contains(&dims) {
+        let idx_name = format!("idx_atproto_chunks_hnsw_{dims}");
+        let ddl = format!(
+            "CREATE INDEX IF NOT EXISTS {idx_name} ON atproto_chunks USING hnsw ((embedding::vector({dims})) vector_cosine_ops) WHERE embedding_dims = {dims}"
+        );
+        Some((idx_name, ddl))
+    } else if (2001..=4000).contains(&dims) {
+        let idx_name = format!("idx_atproto_chunks_hnsw_halfvec_{dims}");
+        let ddl = format!(
+            "CREATE INDEX IF NOT EXISTS {idx_name} ON atproto_chunks USING hnsw ((embedding::halfvec({dims})) halfvec_cosine_ops) WHERE embedding_dims = {dims}"
+        );
+        Some((idx_name, ddl))
+    } else {
+        None
+    }
 }
 
 fn escape_like(s: &str) -> String {
@@ -3022,5 +3128,422 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn selects_vector_and_halfvec_hnsw_ddl_for_dimensions() {
+        assert_eq!(pgvector_cast_type(384), "vector(384)");
+        assert_eq!(pgvector_cast_type(2000), "vector(2000)");
+        assert_eq!(pgvector_cast_type(2560), "halfvec(2560)");
+        assert_eq!(pgvector_cast_type(3072), "halfvec(3072)");
+        assert_eq!(pgvector_cast_type(4000), "halfvec(4000)");
+        assert_eq!(pgvector_cast_type(4096), "vector");
+
+        let (name_384, ddl_384) = hnsw_index_ddl(384).unwrap();
+        assert_eq!(name_384, "idx_atproto_chunks_hnsw_384");
+        assert!(ddl_384.contains("vector(384)") && ddl_384.contains("vector_cosine_ops"));
+
+        let (name_3072, ddl_3072) = hnsw_index_ddl(3072).unwrap();
+        assert_eq!(name_3072, "idx_atproto_chunks_hnsw_halfvec_3072");
+        assert!(ddl_3072.contains("halfvec(3072)") && ddl_3072.contains("halfvec_cosine_ops"));
+
+        assert!(hnsw_index_ddl(0).is_none());
+        assert!(hnsw_index_ddl(4096).is_none());
+    }
+
+    #[tokio::test]
+    async fn vector_iterative_scan_avoids_starvation_supports_halfvec_and_commits_batches_independently()
+    {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::StatusCode,
+            response::{IntoResponse, Response},
+            routing::post,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let space = "at:space/test/issue-10-vector-scaling";
+        let did = "did:plc:testissue10vec";
+
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+
+        #[derive(Clone)]
+        struct MockEmbedState {
+            dims: Arc<AtomicUsize>,
+            fail_on_call: Arc<AtomicUsize>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        async fn mock_embeddings(
+            State(st): State<MockEmbedState>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let call_num = st.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let fail_target = st.fail_on_call.load(Ordering::SeqCst);
+            if fail_target > 0 && call_num == fail_target {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "simulated batch error")
+                    .into_response();
+            }
+            let dims = st.dims.load(Ordering::SeqCst);
+            let inputs = body["input"].as_array().cloned().unwrap_or_default();
+            let data: Vec<Value> = inputs
+                .iter()
+                .enumerate()
+                .map(|(idx, val)| {
+                    let s = val.as_str().unwrap_or("");
+                    let mut v = vec![0.0_f32; dims];
+                    if s.contains("dense") {
+                        v[0] = 1.0;
+                    } else if s.contains("filtered-target") {
+                        v[0] = 0.9;
+                        v[1] = 0.4;
+                    } else {
+                        v[0] = 0.8;
+                        v[1] = 0.6;
+                    }
+                    json!({ "index": idx, "embedding": v })
+                })
+                .collect();
+            Json(json!({ "data": data })).into_response()
+        }
+
+        let embed_state = MockEmbedState {
+            dims: Arc::new(AtomicUsize::new(4)),
+            fail_on_call: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let app = Router::new()
+            .route("/v1/embeddings", post(mock_embeddings))
+            .with_state(embed_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let emb_4d = Embedder::new(&format!("http://{addr}/v1"), "mock-4d-v1", None).unwrap();
+
+        // Part A: 1 dense record with 120 chunks + 20 distinct records (140 total chunks).
+        // Old oversample cap (80) would starve limit=12 down to 1 record!
+        store
+            .upsert_record(
+                space,
+                did,
+                "org.example.session",
+                "dense-rec",
+                "cid-dense",
+                None,
+                &json!({ "title": "dense session" }),
+            )
+            .await
+            .unwrap();
+        for idx in 0..120_i32 {
+            sqlx::query(
+                r#"
+                INSERT INTO atproto_chunks (
+                    space_uri, repo_did, collection, rkey, blob_cid, chunk_index, content, char_count,
+                    embedding, embedding_model, embedding_dims
+                )
+                VALUES ($1, $2, 'org.example.session', 'dense-rec', 'dense-blob', $3, 'dense chunk', 11,
+                        '[1,0,0,0]'::vector, 'mock-4d-v1', 4)
+                "#,
+            )
+            .bind(space)
+            .bind(did)
+            .bind(idx)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        for i in 0..20 {
+            let col = if i < 5 {
+                "org.example.filtered"
+            } else {
+                "org.example.session"
+            };
+            let rec = if i < 3 {
+                json!({ "title": format!("filtered-target record {i}"), "tag": "keep" })
+            } else {
+                json!({ "title": format!("regular record {i}"), "tag": "other" })
+            };
+            store
+                .upsert_record(space, did, col, &format!("rec-{i:02}"), &format!("cid-{i}"), None, &rec)
+                .await
+                .unwrap();
+        }
+
+        // Embed the newly inserted metadata chunks & build HNSW index
+        let report = store
+            .embed_pending_chunks(&emb_4d, 32, None, 2, false)
+            .await
+            .unwrap();
+        assert_eq!(report.hnsw_index.as_deref(), Some("idx_atproto_chunks_hnsw_4"));
+        assert!(report.chunks_embedded >= 20);
+
+        // Unfiltered query for limit=12 must return 12 distinct records (no chunk starvation!)
+        let hits = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("dense query".to_string()),
+                    mode: Some(SearchMode::Vector),
+                    limit: Some(12),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+                Some(&emb_4d),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 12, "iterative scan must not starve on 120 dense chunks");
+        assert_eq!(hits[0].rkey, "dense-rec");
+
+        // Filtered query (`collection` + `contains`) must return only the 3 matching records
+        let filtered_hits = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    collection: Some("org.example.filtered".to_string()),
+                    contains: Some(json!({ "tag": "keep" })),
+                    q: Some("dense query".to_string()),
+                    mode: Some(SearchMode::Vector),
+                    limit: Some(10),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+                Some(&emb_4d),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_hits.len(), 3);
+
+        // Zero-vector chunk (NaN cosine distance) must be excluded and never outrank valid chunks,
+        // and huge client offsets must not overflow.
+        store
+            .upsert_record(
+                space,
+                did,
+                "org.example.session",
+                "zero-vec-rec",
+                "cid-zero",
+                None,
+                &json!({ "title": "zero vector record" }),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE atproto_chunks SET embedding = '[0,0,0,0]'::vector, embedding_model = 'mock-4d-v1', embedding_dims = 4 WHERE space_uri = $1 AND repo_did = $2 AND rkey = 'zero-vec-rec'",
+        )
+        .bind(space)
+        .bind(did)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let hits_with_zero = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("dense query".to_string()),
+                    mode: Some(SearchMode::Vector),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+                Some(&emb_4d),
+            )
+            .await
+            .unwrap();
+        assert!(!hits_with_zero.is_empty());
+        assert!(
+            hits_with_zero.iter().all(|h| h.rkey != "zero-vec-rec"),
+            "zero-vector NaN cosine distance must be excluded from vector hits"
+        );
+        let huge_offset_hits = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("dense query".to_string()),
+                    mode: Some(SearchMode::Vector),
+                    limit: Some(10),
+                    offset: Some(i64::MAX),
+                    ..Default::default()
+                },
+                Some(&emb_4d),
+            )
+            .await
+            .unwrap();
+        assert!(huge_offset_hits.is_empty());
+
+        // Verify migration 006 index exists and Phase 2 re-embeds stale/NULL embedding_model rows
+        let has_model_idx: Option<String> = sqlx::query_scalar(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_atproto_chunks_embedding_model'",
+        )
+        .fetch_optional(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            has_model_idx.as_deref(),
+            Some("idx_atproto_chunks_embedding_model")
+        );
+
+        // Set the newest embedded lead chunk (`zero-vec-rec`) to `embedding_model = NULL`
+        // so `ORDER BY created_at DESC LIMIT 5` covers BOTH `embedding_model IS NULL` and
+        // stale `mock-4d-v1` rows in Phase 2.
+        sqlx::query(
+            "UPDATE atproto_chunks SET embedding_model = NULL WHERE space_uri = $1 AND repo_did = $2 AND rkey = 'zero-vec-rec'",
+        )
+        .bind(space)
+        .bind(did)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let emb_4d_v2 = Embedder::new(&format!("http://{addr}/v1"), "mock-4d-v2", None).unwrap();
+        let reembed_report = store
+            .embed_pending_chunks(&emb_4d_v2, 64, Some(5), 1, true)
+            .await
+            .unwrap();
+        assert_eq!(reembed_report.chunks_embedded, 5);
+        let null_row_model: Option<String> = sqlx::query_scalar(
+            "SELECT embedding_model FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND rkey = 'zero-vec-rec' AND blob_cid = '' AND chunk_index = 0",
+        )
+        .bind(space)
+        .bind(did)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            null_row_model.as_deref(),
+            Some("mock-4d-v2"),
+            "Phase 2 must re-embed rows where embedding_model IS NULL"
+        );
+        let v2_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND embedding_model = 'mock-4d-v2'",
+        )
+        .bind(space)
+        .bind(did)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(v2_count, 5);
+
+        // Part B: Independent sibling batch commits — clear 4 chunks, fail HTTP batch #2
+        sqlx::query(
+            "UPDATE atproto_chunks SET embedding = NULL, embedding_model = NULL, embedding_dims = NULL WHERE space_uri = $1 AND repo_did = $2 AND rkey IN ('rec-00','rec-01','rec-02','rec-03')",
+        )
+        .bind(space)
+        .bind(did)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        embed_state.calls.store(0, Ordering::SeqCst);
+        embed_state.fail_on_call.store(2, Ordering::SeqCst);
+        let partial_err = store.embed_pending_chunks(&emb_4d, 2, Some(4), 2, false).await;
+        assert!(partial_err.is_err());
+        let still_unembedded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND rkey IN ('rec-00','rec-01','rec-02','rec-03') AND embedding IS NULL",
+        )
+        .bind(space)
+        .bind(did)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            still_unembedded, 2,
+            "successful sibling batch of 2 chunks must remain committed when the other batch fails"
+        );
+
+        // Part C: >2000-dim halfvec HNSW indexing and querying (2048 dims)
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+        embed_state.fail_on_call.store(0, Ordering::SeqCst);
+        embed_state.dims.store(2048, Ordering::SeqCst);
+        let emb_2048d =
+            Embedder::new(&format!("http://{addr}/v1"), "mock-2048d-v1", None).unwrap();
+        store
+            .upsert_record(
+                space,
+                did,
+                "org.example.halfvec",
+                "hv-rec-1",
+                "cid-hv-1",
+                None,
+                &json!({ "title": "dense halfvec record" }),
+            )
+            .await
+            .unwrap();
+        let hv_report = store
+            .embed_pending_chunks(&emb_2048d, 8, None, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(hv_report.dims, Some(2048));
+        assert_eq!(
+            hv_report.hnsw_index.as_deref(),
+            Some("idx_atproto_chunks_hnsw_halfvec_2048")
+        );
+        let hv_hits = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("dense query".to_string()),
+                    mode: Some(SearchMode::Vector),
+                    limit: Some(5),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+                Some(&emb_2048d),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hv_hits.len(), 1);
+        assert_eq!(hv_hits[0].rkey, "hv-rec-1");
+
+        server.abort();
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+        let _ = sqlx::query("DROP INDEX IF EXISTS idx_atproto_chunks_hnsw_4")
+            .execute(&store.pool)
+            .await;
+        let _ = sqlx::query("DROP INDEX IF EXISTS idx_atproto_chunks_hnsw_halfvec_2048")
+            .execute(&store.pool)
+            .await;
     }
 }
