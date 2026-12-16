@@ -234,7 +234,7 @@ fn tool_definitions(enable_sql: bool) -> Vec<Value> {
     if enable_sql {
         tools.push(json!({
             "name": "sql_query",
-            "description": "Execute a safe read-only PostgreSQL SELECT query across atproto_records, atproto_blobs, and v_collection_stats (runs in READ ONLY transaction with 5s timeout).",
+            "description": "Execute a safe read-only PostgreSQL SELECT query across atproto_records, atproto_blobs, atproto_chunks, sync_cursors, and v_collection_stats (runs in READ ONLY transaction with 5s timeout). Use atproto_chunks (search_vec / content) for full-text and substring SQL queries.",
             "inputSchema": {
                 "type": "object",
                 "required": ["sql"],

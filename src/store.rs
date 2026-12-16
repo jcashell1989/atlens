@@ -2316,4 +2316,49 @@ mod tests {
                 .unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn migration_drops_redundant_record_and_blob_text_indexes() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+
+        let dropped_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1)",
+        )
+        .bind(vec![
+            "idx_atproto_records_fts",
+            "idx_atproto_records_trgm",
+            "idx_atproto_blobs_fts",
+            "idx_atproto_blobs_trgm",
+        ])
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert!(dropped_indexes.is_empty(), "expected redundant indexes to be dropped: {dropped_indexes:?}");
+
+        let kept_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1) ORDER BY indexname",
+        )
+        .bind(vec!["idx_atproto_chunks_fts", "idx_atproto_chunks_trgm"])
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            kept_indexes,
+            vec!["idx_atproto_chunks_fts", "idx_atproto_chunks_trgm"]
+        );
+
+        let search_vec_tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'search_vec' ORDER BY table_name",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(search_vec_tables, vec!["atproto_chunks"]);
+    }
 }
