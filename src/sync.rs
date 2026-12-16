@@ -1,12 +1,18 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use crate::extract::{BlobRef, extract_blob_text};
+use crate::extract::extract_blob_text;
 use crate::pds::PdsClient;
 use crate::store::Store;
+
+const BLOB_FETCH_CONCURRENCY: usize = 4;
+const MAX_BACKFILL_BLOBS_PER_TICK: i64 = 64;
 
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
@@ -36,6 +42,24 @@ pub struct SyncReport {
     pub blobs_skipped: usize,
 }
 
+#[derive(Debug, Clone)]
+struct PendingBlob {
+    space_uri: String,
+    repo_did: String,
+    collection: String,
+    rkey: String,
+    cid: String,
+    mime_type: Option<String>,
+    size: Option<i64>,
+    is_public: bool,
+}
+
+enum BlobFetchOutcome {
+    Indexed,
+    Skipped,
+    AlreadyExists,
+}
+
 pub async fn sync_once(
     pds: &PdsClient,
     store: &Store,
@@ -47,6 +71,8 @@ pub async fn sync_once(
         .ok_or_else(|| anyhow!("PDS client must be logged in before syncing"))?;
 
     let mut report = SyncReport::default();
+    let mut attempted_cids: HashSet<(String, String)> = HashSet::new();
+    let mut synced_spaces: Vec<String> = Vec::new();
 
     // 1. Discover Spaces to sync (explicit list, or all spaces returned by listSpaces)
     let space_uris = if opts.spaces.is_empty() {
@@ -60,11 +86,19 @@ pub async fn sync_once(
     };
 
     for space_uri in space_uris {
+        synced_spaces.push(space_uri.clone());
         let cursor_state = store.get_cursor(&space_uri, repo_did).await?;
         let since_rev = cursor_state.as_ref().and_then(|c| c.last_rev.clone());
-        let mut page_cursor: Option<String> = None;
+        // Resume interrupted initial backfills from persisted `last_cursor` when `since_rev` is None.
+        let mut page_cursor: Option<String> = if since_rev.is_none() {
+            cursor_state.as_ref().and_then(|c| c.last_cursor.clone())
+        } else {
+            None
+        };
         let mut latest_rev: Option<String> = since_rev.clone();
-        let mut space_ops_count = 0i64;
+        let mut commit_rev_seen = false;
+        let mut max_op_rev: Option<String> = None;
+        let mut space_ops_total = 0i64;
 
         loop {
             let page = pds
@@ -77,11 +111,23 @@ pub async fn sync_once(
                 )
                 .await?;
 
-            if let Some(commit) = &page.commit {
-                latest_rev = Some(commit.rev.clone());
+            if let Some(commit) = &page.commit
+                && !commit.rev.trim().is_empty()
+            {
+                latest_rev = Some(commit.rev.trim().to_string());
+                commit_rev_seen = true;
             }
 
+            let mut page_ops_count = 0i64;
+            let mut page_pending_blobs: Vec<PendingBlob> = Vec::new();
+
             for op in &page.ops {
+                let op_rev = op.rev.trim();
+                if !op_rev.is_empty()
+                    && max_op_rev.as_deref().is_none_or(|cur| op_rev > cur)
+                {
+                    max_op_rev = Some(op_rev.to_string());
+                }
                 if let (Some(cid), Some(value)) = (&op.cid, &op.value) {
                     let outcome = store
                         .upsert_record(
@@ -95,61 +141,91 @@ pub async fn sync_once(
                         )
                         .await?;
                     if outcome.mutated {
-                        space_ops_count += 1;
+                        page_ops_count += 1;
                         report.records_upserted += 1;
                     }
 
                     if outcome.mutated && opts.index_blobs && !outcome.blob_refs.is_empty() {
-                        index_blobs_for_record(
-                            pds,
-                            store,
-                            &space_uri,
-                            repo_did,
-                            &op.collection,
-                            &op.rkey,
-                            &outcome.blob_refs,
-                            opts.max_blob_bytes,
-                            false,
-                            &mut report,
-                        )
-                        .await;
+                        for blob in outcome.blob_refs {
+                            page_pending_blobs.push(PendingBlob {
+                                space_uri: space_uri.clone(),
+                                repo_did: repo_did.to_string(),
+                                collection: op.collection.clone(),
+                                rkey: op.rkey.clone(),
+                                cid: blob.cid,
+                                mime_type: blob.mime_type,
+                                size: blob.size,
+                                is_public: false,
+                            });
+                        }
                     }
-                } else {
-                    if store
-                        .tombstone_record(
-                            &space_uri,
-                            repo_did,
-                            &op.collection,
-                            &op.rkey,
-                            Some(&op.rev),
-                        )
-                        .await?
-                    {
-                        space_ops_count += 1;
-                        report.records_deleted += 1;
-                    }
+                } else if store
+                    .tombstone_record(
+                        &space_uri,
+                        repo_did,
+                        &op.collection,
+                        &op.rkey,
+                        Some(&op.rev),
+                    )
+                    .await?
+                {
+                    page_ops_count += 1;
+                    report.records_deleted += 1;
                 }
             }
 
+            if !page_pending_blobs.is_empty() {
+                fetch_and_store_blobs(
+                    pds,
+                    store,
+                    page_pending_blobs,
+                    opts.max_blob_bytes,
+                    &mut attempted_cids,
+                    &mut report,
+                )
+                .await;
+            }
+
+            space_ops_total += page_ops_count;
+
             match page.cursor {
-                Some(next) if !next.is_empty() => page_cursor = Some(next),
-                _ => break,
+                Some(next) if !next.is_empty() => {
+                    // Checkpoint paging cursor + ops count between pages without prematurely
+                    // advancing `last_rev` until the full op stream completes.
+                    store
+                        .save_cursor(&space_uri, repo_did, None, Some(&next), page_ops_count)
+                        .await?;
+                    page_cursor = Some(next);
+                }
+                _ => {
+                    let final_rev = if commit_rev_seen {
+                        latest_rev.clone()
+                    } else {
+                        match (&max_op_rev, &latest_rev) {
+                            (Some(op_rev), Some(prev)) if op_rev > prev => Some(op_rev.clone()),
+                            (Some(op_rev), None) => Some(op_rev.clone()),
+                            _ => latest_rev.clone(),
+                        }
+                    };
+                    store
+                        .save_cursor(
+                            &space_uri,
+                            repo_did,
+                            final_rev.as_deref(),
+                            None,
+                            page_ops_count,
+                        )
+                        .await?;
+                    latest_rev = final_rev;
+                    break;
+                }
             }
         }
 
-        store
-            .save_cursor(
-                &space_uri,
-                repo_did,
-                latest_rev.as_deref(),
-                None,
-                space_ops_count,
-            )
-            .await?;
         report.spaces_synced += 1;
         info!(
             space = %space_uri,
-            ops = space_ops_count,
+            ops = space_ops_total,
             rev = ?latest_rev,
             "Synced space"
         );
@@ -157,6 +233,7 @@ pub async fn sync_once(
 
     // 2. Optionally sync public repo collections as well (`space_uri = "public"`)
     if opts.include_public {
+        synced_spaces.push("public".to_string());
         let prev_cursor = store.get_cursor("public", repo_did).await?;
         let prev_rev = prev_cursor.as_ref().and_then(|c| c.last_rev.as_deref());
 
@@ -199,6 +276,7 @@ pub async fn sync_once(
                                     break 'collections;
                                 }
                             };
+                            let mut page_pending_blobs: Vec<PendingBlob> = Vec::new();
                             for entry in page.records {
                                 let rkey = entry
                                     .uri
@@ -224,21 +302,32 @@ pub async fn sync_once(
                                     mutated_count += 1;
                                 }
 
-                                if outcome.mutated && opts.index_blobs && !outcome.blob_refs.is_empty() {
-                                    index_blobs_for_record(
-                                        pds,
-                                        store,
-                                        "public",
-                                        repo_did,
-                                        &collection,
-                                        &rkey,
-                                        &outcome.blob_refs,
-                                        opts.max_blob_bytes,
-                                        true,
-                                        &mut report,
-                                    )
-                                    .await;
+                                if outcome.mutated && opts.index_blobs && !outcome.blob_refs.is_empty()
+                                {
+                                    for blob in outcome.blob_refs {
+                                        page_pending_blobs.push(PendingBlob {
+                                            space_uri: "public".to_string(),
+                                            repo_did: repo_did.to_string(),
+                                            collection: collection.clone(),
+                                            rkey: rkey.clone(),
+                                            cid: blob.cid,
+                                            mime_type: blob.mime_type,
+                                            size: blob.size,
+                                            is_public: true,
+                                        });
+                                    }
                                 }
+                            }
+                            if !page_pending_blobs.is_empty() {
+                                fetch_and_store_blobs(
+                                    pds,
+                                    store,
+                                    page_pending_blobs,
+                                    opts.max_blob_bytes,
+                                    &mut attempted_cids,
+                                    &mut report,
+                                )
+                                .await;
                             }
                             match page.cursor {
                                 Some(next) if !next.is_empty() => cursor = Some(next),
@@ -291,75 +380,226 @@ pub async fn sync_once(
         }
     }
 
+    // 3. Bounded backfill pass: retry blobs referenced by active records that are still
+    //    missing from `atproto_blobs` (e.g. transient fetch errors from earlier ticks).
+    if opts.index_blobs && !synced_spaces.is_empty() {
+        let missing = store
+            .list_missing_blobs(repo_did, &synced_spaces, MAX_BACKFILL_BLOBS_PER_TICK)
+            .await?;
+        let retry_batch: Vec<PendingBlob> = missing
+            .into_iter()
+            .filter(|m| !attempted_cids.contains(&(m.space_uri.clone(), m.cid.clone())))
+            .map(|m| {
+                let is_public = m.space_uri == "public";
+                PendingBlob {
+                    space_uri: m.space_uri,
+                    repo_did: m.repo_did,
+                    collection: m.collection,
+                    rkey: m.rkey,
+                    cid: m.cid,
+                    mime_type: m.mime_type,
+                    size: m.size,
+                    is_public,
+                }
+            })
+            .collect();
+
+        if !retry_batch.is_empty() {
+            fetch_and_store_blobs(
+                pds,
+                store,
+                retry_batch,
+                opts.max_blob_bytes,
+                &mut attempted_cids,
+                &mut report,
+            )
+            .await;
+        }
+    }
+
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn index_blobs_for_record(
+async fn fetch_and_store_blobs(
     pds: &PdsClient,
     store: &Store,
-    space_uri: &str,
-    repo_did: &str,
-    collection: &str,
-    rkey: &str,
-    blob_refs: &[BlobRef],
+    blobs: Vec<PendingBlob>,
     max_blob_bytes: usize,
-    is_public: bool,
+    attempted_cids: &mut HashSet<(String, String)>,
     report: &mut SyncReport,
 ) {
-    for blob in blob_refs {
-        if let Ok(true) = store.blob_exists(space_uri, repo_did, &blob.cid).await {
+    let mut to_fetch = Vec::new();
+
+    for blob in blobs {
+        if let Ok(true) = store
+            .blob_exists(&blob.space_uri, &blob.repo_did, &blob.cid)
+            .await
+        {
             let _ = store
-                .ensure_blob_chunks_for_record(space_uri, repo_did, collection, rkey, &blob.cid)
+                .ensure_blob_chunks_for_record(
+                    &blob.space_uri,
+                    &blob.repo_did,
+                    &blob.collection,
+                    &blob.rkey,
+                    &blob.cid,
+                )
                 .await;
             continue;
         }
+
+        let key = (blob.space_uri.clone(), blob.cid.clone());
+        if !attempted_cids.insert(key) {
+            continue;
+        }
+
+        // Non-retryable oversized blob (known from metadata): persist a marker row with
+        // `text_content = NULL` so future backfill ticks never re-attempt it.
         if let Some(size) = blob.size
-            && size as usize > max_blob_bytes
+            && size > 0
+            && (size as u64) > (max_blob_bytes as u64)
         {
+            let _ = store
+                .upsert_blob(
+                    &blob.space_uri,
+                    &blob.repo_did,
+                    &blob.collection,
+                    &blob.rkey,
+                    &blob.cid,
+                    blob.mime_type.as_deref(),
+                    Some(size),
+                    None,
+                )
+                .await;
             report.blobs_skipped += 1;
             continue;
         }
-        let fetched = if is_public {
-            pds.get_public_blob(repo_did, &blob.cid, max_blob_bytes).await
-        } else {
-            pds.get_space_blob(space_uri, repo_did, &blob.cid, max_blob_bytes)
-                .await
-        };
-        match fetched {
-            Ok(None) => {
-                report.blobs_skipped += 1;
-                continue;
-            }
-            Ok(Some((http_mime, bytes))) => {
-                if bytes.len() > max_blob_bytes {
-                    report.blobs_skipped += 1;
-                    continue;
-                }
-                let mime = blob.mime_type.as_deref().or(http_mime.as_deref());
-                let text = extract_blob_text(&bytes, mime);
-                if let Err(err) = store
-                    .upsert_blob(
-                        space_uri,
-                        repo_did,
-                        collection,
-                        rkey,
-                        &blob.cid,
-                        mime,
-                        Some(bytes.len() as i64),
-                        text.as_deref(),
-                    )
-                    .await
-                {
-                    warn!(cid = %blob.cid, error = %err, "Failed to store indexed blob");
-                } else {
-                    report.blobs_indexed += 1;
-                }
-            }
+
+        to_fetch.push(blob);
+    }
+
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    let sem = Arc::new(Semaphore::new(BLOB_FETCH_CONCURRENCY));
+    let mut set = JoinSet::new();
+
+    for blob in to_fetch {
+        let pds = pds.clone();
+        let store = store.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return BlobFetchOutcome::Skipped;
+            };
+            fetch_one_blob(&pds, &store, &blob, max_blob_bytes).await
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(BlobFetchOutcome::Indexed) => report.blobs_indexed += 1,
+            Ok(BlobFetchOutcome::Skipped) => report.blobs_skipped += 1,
+            Ok(BlobFetchOutcome::AlreadyExists) => {}
             Err(err) => {
-                warn!(cid = %blob.cid, error = %err, "Failed to fetch blob from PDS");
+                warn!(error = %err, "Blob fetch worker task failed");
                 report.blobs_skipped += 1;
             }
+        }
+    }
+}
+
+async fn fetch_one_blob(
+    pds: &PdsClient,
+    store: &Store,
+    blob: &PendingBlob,
+    max_blob_bytes: usize,
+) -> BlobFetchOutcome {
+    if let Ok(true) = store
+        .blob_exists(&blob.space_uri, &blob.repo_did, &blob.cid)
+        .await
+    {
+        let _ = store
+            .ensure_blob_chunks_for_cid(&blob.space_uri, &blob.repo_did, &blob.cid)
+            .await;
+        return BlobFetchOutcome::AlreadyExists;
+    }
+
+    let fetched = if blob.is_public {
+        pds.get_public_blob(&blob.repo_did, &blob.cid, max_blob_bytes)
+            .await
+    } else {
+        pds.get_space_blob(&blob.space_uri, &blob.repo_did, &blob.cid, max_blob_bytes)
+            .await
+    };
+
+    match fetched {
+        Ok(None) => {
+            // Streamed blob exceeded `max_blob_bytes` (even without metadata `size`):
+            // persist a non-retryable marker row with `text_content = NULL`.
+            let reported_size = blob
+                .size
+                .filter(|&s| s > 0 && (s as u64) > (max_blob_bytes as u64))
+                .or_else(|| i64::try_from(max_blob_bytes).ok().and_then(|v| v.checked_add(1)));
+            let _ = store
+                .upsert_blob(
+                    &blob.space_uri,
+                    &blob.repo_did,
+                    &blob.collection,
+                    &blob.rkey,
+                    &blob.cid,
+                    blob.mime_type.as_deref(),
+                    reported_size,
+                    None,
+                )
+                .await;
+            BlobFetchOutcome::Skipped
+        }
+        Ok(Some((http_mime, bytes))) => {
+            if bytes.len() > max_blob_bytes {
+                let _ = store
+                    .upsert_blob(
+                        &blob.space_uri,
+                        &blob.repo_did,
+                        &blob.collection,
+                        &blob.rkey,
+                        &blob.cid,
+                        blob.mime_type.as_deref().or(http_mime.as_deref()),
+                        i64::try_from(bytes.len()).ok(),
+                        None,
+                    )
+                    .await;
+                return BlobFetchOutcome::Skipped;
+            }
+            let mime = blob.mime_type.as_deref().or(http_mime.as_deref());
+            let text = extract_blob_text(&bytes, mime);
+            if let Err(err) = store
+                .upsert_blob(
+                    &blob.space_uri,
+                    &blob.repo_did,
+                    &blob.collection,
+                    &blob.rkey,
+                    &blob.cid,
+                    mime,
+                    i64::try_from(bytes.len()).ok(),
+                    text.as_deref(),
+                )
+                .await
+            {
+                warn!(cid = %blob.cid, error = %err, "Failed to store indexed blob");
+                BlobFetchOutcome::Skipped
+            } else {
+                if text.is_some() {
+                    let _ = store
+                        .ensure_blob_chunks_for_cid(&blob.space_uri, &blob.repo_did, &blob.cid)
+                        .await;
+                }
+                BlobFetchOutcome::Indexed
+            }
+        }
+        Err(err) => {
+            warn!(cid = %blob.cid, error = %err, "Failed to fetch blob from PDS; will retry in backfill");
+            BlobFetchOutcome::Skipped
         }
     }
 }
@@ -367,6 +607,7 @@ async fn index_blobs_for_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::QueryParams;
     use axum::{
         Json, Router,
         extract::{Query, State},
@@ -380,6 +621,7 @@ mod tests {
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::time::Duration;
 
     #[derive(Clone)]
     struct MockPublicPdsState {
@@ -458,7 +700,7 @@ mod tests {
 
     async fn mock_get_public_blob(State(st): State<MockPublicPdsState>) -> Response {
         st.get_blob_calls.fetch_add(1, Ordering::SeqCst);
-        (StatusCode::NOT_FOUND, "missing blob").into_response()
+        (StatusCode::OK, [("content-type", "text/plain")], "indexed public blob").into_response()
     }
 
     #[tokio::test]
@@ -494,9 +736,9 @@ mod tests {
                     "text": "Hello public repo",
                     "attachment": {
                         "$type": "blob",
-                        "ref": { "$link": "bafkreimissingblob1" },
+                        "ref": { "$link": "bafkreipublicblob1" },
                         "mimeType": "text/plain",
-                        "size": 12
+                        "size": 19
                     }
                 }
             })],
@@ -558,11 +800,12 @@ mod tests {
             max_blob_bytes: 1024 * 1024,
         };
 
-        // Tick 1: initial sync of 2 records across 2 collections (post-1 attempts blob fetch once)
+        // Tick 1: initial sync of 2 records across 2 collections (post-1 indexes its blob once)
         let r1 = sync_once(&pds, &store, &opts).await.unwrap();
         assert_eq!(r1.records_upserted, 2);
         assert_eq!(r1.records_deleted, 0);
-        assert_eq!(r1.blobs_skipped, 1);
+        assert_eq!(r1.blobs_indexed, 1);
+        assert_eq!(r1.blobs_skipped, 0);
         assert_eq!(state.get_blob_calls.load(Ordering::SeqCst), 1);
         let c1 = store.get_cursor("public", did).await.unwrap().unwrap();
         assert_eq!(c1.last_rev.as_deref(), Some("rev-1"));
@@ -682,6 +925,350 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "partial scan must not tombstone active records"
+        );
+
+        server.abort();
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records", "sync_cursors"] {
+            let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
+            sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockSpacePdsState {
+        did: String,
+        space: String,
+        transient_fail_remaining: Arc<AtomicUsize>,
+        page2_fail_remaining: Arc<AtomicUsize>,
+        page1_calls: Arc<AtomicUsize>,
+        oversized_calls: Arc<AtomicUsize>,
+        meta_oversized_calls: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    async fn mock_space_create_session(State(st): State<MockSpacePdsState>) -> Json<Value> {
+        Json(json!({
+            "did": st.did,
+            "handle": "space.test",
+            "accessJwt": "mock-space-jwt",
+            "refreshJwt": "mock-space-refresh"
+        }))
+    }
+
+    async fn mock_space_list_spaces(State(st): State<MockSpacePdsState>) -> Json<Value> {
+        Json(json!({
+            "spaces": [{ "space": st.space }]
+        }))
+    }
+
+    async fn mock_space_list_ops(
+        State(st): State<MockSpacePdsState>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Response {
+        if params.get("since").map(String::as_str) == Some("rev-op-9") {
+            return Json(json!({ "ops": [] })).into_response();
+        }
+        if params.get("cursor").map(String::as_str) == Some("page-2") {
+            let fail = st.page2_fail_remaining.fetch_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |v| if v > 0 { Some(v - 1) } else { None },
+            );
+            if fail.is_ok() {
+                return (StatusCode::BAD_GATEWAY, "transient page 2 failure").into_response();
+            }
+            // Page 2: omits `commit`, emits descending op revs (`rev-op-9` before `rev-op-2`)
+            // so fallback must select the maximum rev (`rev-op-9`).
+            // Also includes a second record sharing `bafkreitransient`, a metadata-oversized blob,
+            // a streamed oversized blob (without `size`), and 5 concurrent blobs.
+            let mut ops = vec![
+                json!({
+                    "rev": "rev-op-9",
+                    "collection": "org.example.agent.session",
+                    "rkey": "sess-oversized",
+                    "cid": "cid-oversized-rec",
+                    "value": {
+                        "$type": "org.example.agent.session",
+                        "title": "Oversized blob without metadata size",
+                        "transcriptBlob": {
+                            "$type": "blob",
+                            "ref": { "$link": "bafkreioversized" },
+                            "mimeType": "text/plain"
+                        }
+                    }
+                }),
+                json!({
+                    "rev": "rev-op-5",
+                    "collection": "org.example.agent.session",
+                    "rkey": "sess-meta-oversized",
+                    "cid": "cid-meta-oversized-rec",
+                    "value": {
+                        "$type": "org.example.agent.session",
+                        "title": "Oversized blob with metadata size",
+                        "transcriptBlob": {
+                            "$type": "blob",
+                            "ref": { "$link": "bafkreimetaoversized" },
+                            "mimeType": "text/plain",
+                            "size": 999999
+                        }
+                    }
+                }),
+                json!({
+                    "rev": "rev-op-4",
+                    "collection": "org.example.agent.session",
+                    "rkey": "sess-transient-sibling",
+                    "cid": "cid-transient-sibling",
+                    "value": {
+                        "$type": "org.example.agent.session",
+                        "title": "Second record sharing transient blob",
+                        "transcriptBlob": {
+                            "$type": "blob",
+                            "ref": { "$link": "bafkreitransient" },
+                            "mimeType": "text/plain",
+                            "size": 40
+                        }
+                    }
+                }),
+            ];
+            for i in 1..=5 {
+                ops.push(json!({
+                    "rev": "rev-op-2",
+                    "collection": "org.example.agent.session",
+                    "rkey": format!("sess-conc-{i}"),
+                    "cid": format!("cid-conc-{i}"),
+                    "value": {
+                        "$type": "org.example.agent.session",
+                        "title": format!("Concurrent blob {i}"),
+                        "transcriptBlob": {
+                            "$type": "blob",
+                            "ref": { "$link": format!("bafkreiconc{i}") },
+                            "mimeType": "text/plain",
+                            "size": -1
+                        }
+                    }
+                }));
+            }
+            return Json(json!({ "ops": ops })).into_response();
+        }
+        st.page1_calls.fetch_add(1, Ordering::SeqCst);
+        // Page 1: omits `commit`, returns a record whose blob initially fails with 503
+        Json(json!({
+            "cursor": "page-2",
+            "ops": [{
+                "rev": "rev-op-1",
+                "collection": "org.example.agent.session",
+                "rkey": "sess-transient",
+                "cid": "cid-transient-rec",
+                "value": {
+                    "$type": "org.example.agent.session",
+                    "title": "Transient blob session",
+                    "transcriptBlob": {
+                        "$type": "blob",
+                        "ref": { "$link": "bafkreitransient" },
+                        "mimeType": "text/plain",
+                        "size": 40
+                    }
+                }
+            }]
+        }))
+        .into_response()
+    }
+
+    async fn mock_space_get_blob(
+        State(st): State<MockSpacePdsState>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Response {
+        let cid = params.get("cid").cloned().unwrap_or_default();
+        if cid == "bafkreitransient" {
+            let prev = st.transient_fail_remaining.fetch_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |v| if v > 0 { Some(v - 1) } else { None },
+            );
+            if prev.is_ok() {
+                return (StatusCode::SERVICE_UNAVAILABLE, "temporary 503").into_response();
+            }
+            return (
+                StatusCode::OK,
+                [("content-type", "text/plain")],
+                "backfilledtransientblobtoken recovered text",
+            )
+                .into_response();
+        }
+        if cid == "bafkreioversized" {
+            st.oversized_calls.fetch_add(1, Ordering::SeqCst);
+            let body = "X".repeat(512);
+            return (StatusCode::OK, [("content-type", "text/plain")], body).into_response();
+        }
+        if cid == "bafkreimetaoversized" {
+            st.meta_oversized_calls.fetch_add(1, Ordering::SeqCst);
+            return (StatusCode::OK, "should not be fetched").into_response();
+        }
+        let current = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        st.max_in_flight.fetch_max(current, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        st.in_flight.fetch_sub(1, Ordering::SeqCst);
+        (
+            StatusCode::OK,
+            [("content-type", "text/plain")],
+            format!("concurrent payload for {cid}"),
+        )
+            .into_response()
+    }
+
+    #[tokio::test]
+    async fn retries_transiently_failed_blobs_marks_oversized_and_falls_back_to_op_rev() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let did = "did:plc:testissue6spacereliability";
+        let space = format!("at:space/{did}/org.example.vault/personal");
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records", "sync_cursors"] {
+            let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
+            sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
+        }
+
+        let state = MockSpacePdsState {
+            did: did.to_string(),
+            space: space.clone(),
+            // Fails twice: once on Tick 1 (page 1), once on Tick 2 (page 2 sibling) so backfill
+            // on Tick 3 must recover the shared blob for BOTH records!
+            transient_fail_remaining: Arc::new(AtomicUsize::new(2)),
+            page2_fail_remaining: Arc::new(AtomicUsize::new(1)),
+            page1_calls: Arc::new(AtomicUsize::new(0)),
+            oversized_calls: Arc::new(AtomicUsize::new(0)),
+            meta_oversized_calls: Arc::new(AtomicUsize::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/xrpc/com.atproto.server.createSession",
+                post(mock_space_create_session),
+            )
+            .route(
+                "/xrpc/com.atproto.space.listSpaces",
+                get(mock_space_list_spaces),
+            )
+            .route(
+                "/xrpc/com.atproto.space.listRepoOps",
+                get(mock_space_list_ops),
+            )
+            .route(
+                "/xrpc/com.atproto.space.getBlob",
+                get(mock_space_get_blob),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut pds = PdsClient::new(&format!("http://{addr}")).unwrap();
+        pds.login("space.test", "secret").await.unwrap();
+        let opts = SyncOptions {
+            spaces: Vec::new(),
+            include_public: false,
+            index_blobs: true,
+            max_blob_bytes: 128,
+        };
+
+        // Tick 1: page 1 succeeds and checkpoints `last_cursor = "page-2"`, then page 2 fails (502).
+        let err = sync_once(&pds, &store, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("502"));
+        assert_eq!(state.page1_calls.load(Ordering::SeqCst), 1);
+        let cur_mid = store.get_cursor(&space, did).await.unwrap().unwrap();
+        assert_eq!(cur_mid.last_rev, None, "must not advance last_rev on interrupted backfill");
+        assert_eq!(cur_mid.last_cursor.as_deref(), Some("page-2"));
+        assert_eq!(cur_mid.records_synced, 1);
+
+        // Tick 2: resumes directly from `cursor="page-2"` without re-fetching page 1.
+        // - Descending op revs (`rev-op-9` -> `rev-op-2`) -> picks max rev `rev-op-9`.
+        // - Negative `size: -1` blobs on `sess-conc-*` are NOT skipped and fetch concurrently (<= 4).
+        // - Both metadata-oversized and streamed-oversized write `text_content IS NULL` marker rows.
+        let r2 = sync_once(&pds, &store, &opts).await.unwrap();
+        assert_eq!(state.page1_calls.load(Ordering::SeqCst), 1, "must resume from page-2 without re-fetching page 1");
+        assert_eq!(r2.records_upserted, 8);
+        assert_eq!(r2.blobs_indexed, 5);
+        assert_eq!(r2.blobs_skipped, 3); // meta oversized + streamed oversized + transient sibling
+        assert_eq!(state.oversized_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.meta_oversized_calls.load(Ordering::SeqCst), 0);
+        let peak = state.max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=BLOB_FETCH_CONCURRENCY).contains(&peak),
+            "expected bounded concurrent blob fetches (2..={BLOB_FETCH_CONCURRENCY}), got {peak}"
+        );
+
+        let cur2 = store.get_cursor(&space, did).await.unwrap().unwrap();
+        assert_eq!(
+            cur2.last_rev.as_deref(),
+            Some("rev-op-9"),
+            "must select highest op.rev when page.commit is None even on descending streams"
+        );
+        assert_eq!(cur2.last_cursor, None);
+        assert_eq!(cur2.records_synced, 9);
+
+        // Both oversized marker rows must exist with `text_content IS NULL`
+        for cid in ["bafkreioversized", "bafkreimetaoversized"] {
+            let text_opt: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT text_content FROM atproto_blobs WHERE space_uri = $1 AND repo_did = $2 AND cid = $3",
+            )
+            .bind(&space)
+            .bind(did)
+            .bind(cid)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            assert_eq!(text_opt, Some(None), "oversized blob {cid} must have NULL text_content marker");
+        }
+        assert!(!store.blob_exists(&space, did, "bafkreitransient").await.unwrap());
+
+        // Tick 3: listRepoOps(since="rev-op-9") returns 0 ops, so backfill pass retries
+        // `bafkreitransient` (now 200 OK) without re-streaming oversized blobs, and populates
+        // searchable chunks for BOTH records referencing `bafkreitransient`.
+        let r3 = sync_once(&pds, &store, &opts).await.unwrap();
+        assert_eq!(r3.records_upserted, 0);
+        assert_eq!(r3.blobs_indexed, 1);
+        assert_eq!(r3.blobs_skipped, 0);
+        assert_eq!(state.oversized_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.meta_oversized_calls.load(Ordering::SeqCst), 0);
+        assert!(store.blob_exists(&space, did, "bafkreitransient").await.unwrap());
+
+        let hits = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.clone()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("backfilledtransientblobtoken".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut hit_rkeys: Vec<String> = hits.iter().map(|h| h.rkey.clone()).collect();
+        hit_rkeys.sort();
+        assert_eq!(
+            hit_rkeys,
+            vec![
+                "sess-transient".to_string(),
+                "sess-transient-sibling".to_string()
+            ],
+            "backfilled shared blob must populate chunks for all referencing records"
         );
 
         server.abort();

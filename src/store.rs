@@ -189,6 +189,17 @@ pub struct UpsertRecordOutcome {
     pub mutated: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct MissingBlobRef {
+    pub space_uri: String,
+    pub repo_did: String,
+    pub collection: String,
+    pub rkey: String,
+    pub cid: String,
+    pub mime_type: Option<String>,
+    pub size: Option<i64>,
+}
+
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
@@ -514,6 +525,92 @@ impl Store {
         .await?;
         if let Some(Some(content)) = text {
             self.replace_chunks(space_uri, repo_did, collection, rkey, cid, &content)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Queries active records referencing blob CIDs that have no row yet in `atproto_blobs`
+    /// (e.g., blobs whose initial fetch failed transiently), bounded by `limit` per tick.
+    pub async fn list_missing_blobs(
+        &self,
+        repo_did: &str,
+        allowed_spaces: &[String],
+        limit: i64,
+    ) -> Result<Vec<MissingBlobRef>> {
+        if allowed_spaces.is_empty() || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT ON (r.space_uri, r.repo_did, u.blob_cid)
+                r.space_uri, r.repo_did, r.collection, r.rkey, u.blob_cid AS cid, r.record
+            FROM atproto_records r
+            CROSS JOIN LATERAL unnest(r.blob_cids) AS u(blob_cid)
+            LEFT JOIN atproto_blobs b
+              ON b.space_uri = r.space_uri AND b.repo_did = r.repo_did AND b.cid = u.blob_cid
+            WHERE r.repo_did = $1
+              AND r.deleted_at IS NULL
+              AND r.space_uri = ANY($2)
+              AND b.cid IS NULL
+            ORDER BY r.space_uri, r.repo_did, u.blob_cid, r.indexed_at DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(repo_did)
+        .bind(allowed_spaces)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let cid: String = row.get("cid");
+            let record: Value = row.get("record");
+            let meta = extract_blob_refs(&record)
+                .into_iter()
+                .find(|b| b.cid == cid);
+            out.push(MissingBlobRef {
+                space_uri: row.get("space_uri"),
+                repo_did: row.get("repo_did"),
+                collection: row.get("collection"),
+                rkey: row.get("rkey"),
+                cid,
+                mime_type: meta.as_ref().and_then(|m| m.mime_type.clone()),
+                size: meta.and_then(|m| m.size),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Ensures every active record referencing `cid` in `(space_uri, repo_did)` has
+    /// blob chunks populated from `atproto_blobs`.
+    pub async fn ensure_blob_chunks_for_cid(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        cid: &str,
+    ) -> Result<()> {
+        let rows = sqlx::query(
+            r#"
+            SELECT collection, rkey
+            FROM atproto_records
+            WHERE space_uri = $1
+              AND repo_did = $2
+              AND deleted_at IS NULL
+              AND blob_cids @> ARRAY[$3]::text[]
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(cid)
+        .fetch_all(&self.pool)
+        .await?;
+
+        for row in rows {
+            let collection: String = row.get("collection");
+            let rkey: String = row.get("rkey");
+            self.ensure_blob_chunks_for_record(space_uri, repo_did, &collection, &rkey, cid)
                 .await?;
         }
         Ok(())
