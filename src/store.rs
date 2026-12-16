@@ -6,7 +6,10 @@ use sqlx::{Column, PgPool, QueryBuilder, Row, TypeInfo, postgres::PgPoolOptions}
 use std::collections::{BTreeMap, HashMap};
 
 use crate::embed::{Embedder, to_pgvector_literal};
-use crate::extract::{chunk_text, extract_blob_refs, extract_created_at, extract_search_text};
+use crate::extract::{
+    chunk_text, extract_blob_refs, extract_created_at, extract_search_text, json_has_nul,
+    sanitize_json_nuls, strip_nul,
+};
 
 const CHUNK_TARGET_CHARS: usize = 1500;
 const CHUNK_OVERLAP_CHARS: usize = 200;
@@ -243,10 +246,11 @@ impl Store {
         rev: Option<&str>,
         record: &Value,
     ) -> Result<Vec<crate::extract::BlobRef>> {
-        let search_text = extract_search_text(record);
-        let blob_refs = extract_blob_refs(record);
+        let clean_record = sanitize_json_nuls(record);
+        let search_text = extract_search_text(clean_record.as_ref());
+        let blob_refs = extract_blob_refs(clean_record.as_ref());
         let blob_cids: Vec<String> = blob_refs.iter().map(|b| b.cid.clone()).collect();
-        let created_at = extract_created_at(record);
+        let created_at = extract_created_at(clean_record.as_ref());
 
         sqlx::query(
             r#"
@@ -273,7 +277,7 @@ impl Store {
         .bind(rkey)
         .bind(cid)
         .bind(rev)
-        .bind(record)
+        .bind(clean_record.as_ref())
         .bind(&search_text)
         .bind(&blob_cids)
         .bind(created_at)
@@ -347,7 +351,12 @@ impl Store {
         size_bytes: Option<i64>,
         text_content: Option<&str>,
     ) -> Result<()> {
-        let char_count = text_content.map(|s| s.chars().count() as i32).unwrap_or(0);
+        let clean_mime = mime_type.map(strip_nul);
+        let clean_text = text_content.map(strip_nul);
+        let clean_text_ref = clean_text.as_deref();
+        let char_count = clean_text_ref
+            .map(|s| s.chars().count() as i32)
+            .unwrap_or(0);
         sqlx::query(
             r#"
             INSERT INTO atproto_blobs (
@@ -366,14 +375,14 @@ impl Store {
         .bind(space_uri)
         .bind(repo_did)
         .bind(cid)
-        .bind(mime_type)
+        .bind(clean_mime.as_deref())
         .bind(size_bytes)
-        .bind(text_content)
+        .bind(clean_text_ref)
         .bind(char_count)
         .execute(&self.pool)
         .await?;
 
-        if let Some(text) = text_content {
+        if let Some(text) = clean_text_ref {
             self.replace_chunks(space_uri, repo_did, collection, rkey, cid, text)
                 .await?;
         }
@@ -1524,15 +1533,6 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-fn json_has_nul(v: &Value) -> bool {
-    match v {
-        Value::String(s) => s.contains('\0'),
-        Value::Array(arr) => arr.iter().any(json_has_nul),
-        Value::Object(map) => map.iter().any(|(k, val)| k.contains('\0') || json_has_nul(val)),
-        _ => false,
-    }
-}
-
 fn validate_no_nul_query_params(params: &QueryParams) -> Result<()> {
     let str_has_nul = [
         params.space_uri.as_deref(),
@@ -1984,5 +1984,85 @@ mod tests {
         assert!(validate_read_only_sql("SELECT * FROM pg_stat_activity").is_err());
         assert!(validate_read_only_sql("SELECT current_setting('data_directory')").is_err());
         assert!(validate_read_only_sql("SELECT 'nul\0byte'").is_err());
+    }
+
+    #[tokio::test]
+    async fn upsert_record_and_blob_strip_nul_bytes_in_postgres() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let space = "at:space/test/issue-7-nul-strip";
+        let did = "did:plc:testissue7nul";
+        let collection = "org.example.agent.session";
+        let rkey = "sess-nul-test";
+        let blob_cid = "bafkreinultestcid";
+
+        // Clean any prior run
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+
+        let record = json!({
+            "$type": collection,
+            "title": "NUL\u{0000}Session",
+            "bad\u{0000}field": "value\u{0000}here",
+            "transcriptBlob": {
+                "$type": "blob",
+                "ref": { "$link": blob_cid },
+                "mimeType": "application/zstd",
+                "size": 128
+            }
+        });
+
+        store
+            .upsert_record(space, did, collection, rkey, "cid-nul-1", Some("rev1"), &record)
+            .await
+            .unwrap();
+        store
+            .upsert_blob(
+                space,
+                did,
+                collection,
+                rkey,
+                blob_cid,
+                Some("text/plain\0"),
+                Some(20),
+                Some("terminal\0output\0clean"),
+            )
+            .await
+            .unwrap();
+
+        let detail = store
+            .get_record(space, did, collection, rkey)
+            .await
+            .unwrap()
+            .expect("record should exist");
+        assert_eq!(detail.record["title"], "NULSession");
+        assert_eq!(detail.record["badfield"], "valuehere");
+        assert_eq!(detail.blobs.len(), 1);
+        assert_eq!(
+            detail.blobs[0].text_content.as_deref(),
+            Some("terminaloutputclean")
+        );
+
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
     }
 }

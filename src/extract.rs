@@ -1,7 +1,53 @@
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::io::Read;
+
+/// Strips PostgreSQL-incompatible NUL (`\0`) characters without allocating when absent.
+pub fn strip_nul(s: &str) -> Cow<'_, str> {
+    if s.contains('\0') {
+        Cow::Owned(s.replace('\0', ""))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Returns `true` if any JSON string value or object key contains a NUL (`\0`) character.
+pub fn json_has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(arr) => arr.iter().any(json_has_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, val)| k.contains('\0') || json_has_nul(val)),
+        _ => false,
+    }
+}
+
+/// Recursively strips NUL (`\0`) characters from JSON keys and string values so the
+/// result is safe to persist into PostgreSQL `JSONB`. Borrows without cloning when clean.
+pub fn sanitize_json_nuls(value: &Value) -> Cow<'_, Value> {
+    if !json_has_nul(value) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(strip_json_nuls_owned(value))
+}
+
+fn strip_json_nuls_owned(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(s.replace('\0', "")),
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_json_nuls_owned).collect()),
+        Value::Object(map) => {
+            let mut clean = Map::with_capacity(map.len());
+            for (k, v) in map {
+                clean.insert(k.replace('\0', ""), strip_json_nuls_owned(v));
+            }
+            Value::Object(clean)
+        }
+        other => other.clone(),
+    }
+}
 
 const MAX_RECORD_SEARCH_CHARS: usize = 180_000;
 const MAX_BLOB_TEXT_CHARS: usize = 450_000;
@@ -114,7 +160,8 @@ fn collect_strings(
             if key.is_some_and(is_boilerplate_key) {
                 return;
             }
-            let trimmed = s.trim();
+            let clean = strip_nul(s);
+            let trimmed = clean.trim();
             if trimmed.is_empty() || is_boilerplate_value(key, trimmed) {
                 return;
             }
@@ -254,7 +301,8 @@ pub fn extract_blob_text(bytes: &[u8], mime_type: Option<&str>) -> Option<String
     // 1. Decompress if zstd or gzip (check magic bytes too), capped against zip bombs
     let raw = decompress_with_limit(bytes, &mime, MAX_DECOMPRESSED_BYTES)?;
 
-    let text = String::from_utf8(raw).ok()?;
+    let raw_text = String::from_utf8(raw).ok()?;
+    let text = strip_nul(&raw_text).into_owned();
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -265,8 +313,9 @@ pub fn extract_blob_text(bytes: &[u8], mime_type: Option<&str>) -> Option<String
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
     {
         let extracted = extract_transcript_or_json_text(&val);
-        if !extracted.is_empty() {
-            return Some(truncate_chars(extracted, MAX_BLOB_TEXT_CHARS));
+        let clean = strip_nul(&extracted);
+        if !clean.trim().is_empty() {
+            return Some(truncate_chars(clean.into_owned(), MAX_BLOB_TEXT_CHARS));
         }
     }
 
@@ -284,9 +333,11 @@ pub fn extract_blob_text(bytes: &[u8], mime_type: Option<&str>) -> Option<String
             }
             if let Ok(val) = serde_json::from_str::<Value>(t) {
                 let s = extract_transcript_or_json_text(&val);
-                if !s.is_empty() {
-                    chars += s.len() + 1;
-                    lines_out.push(s);
+                let clean = strip_nul(&s);
+                if !clean.trim().is_empty() {
+                    let line_str = clean.into_owned();
+                    chars += line_str.len() + 1;
+                    lines_out.push(line_str);
                     if chars >= MAX_BLOB_TEXT_CHARS {
                         break;
                     }
@@ -308,18 +359,20 @@ fn extract_transcript_or_json_text(val: &Value) -> String {
     if let Some(steps) = val.get("steps").and_then(Value::as_array) {
         let mut out = Vec::new();
         for step in steps {
-            let role = step
+            let raw_role = step
                 .get("source")
                 .or_else(|| step.get("role"))
                 .and_then(Value::as_str)
                 .unwrap_or("step");
-            let msg = step
+            let role = strip_nul(raw_role);
+            let raw_msg = step
                 .get("message")
                 .or_else(|| step.get("content"))
                 .or_else(|| step.get("text"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+                .unwrap_or("");
+            let clean_msg = strip_nul(raw_msg);
+            let msg = clean_msg.trim();
             if msg.is_empty() {
                 continue;
             }
@@ -327,12 +380,13 @@ fn extract_transcript_or_json_text(val: &Value) -> String {
             if msg.starts_with('{')
                 && let Ok(inner) = serde_json::from_str::<Value>(msg)
             {
-                let inner_role = inner
+                let raw_inner_role = inner
                     .get("role")
                     .or_else(|| inner.get("source"))
                     .or_else(|| inner.get("type"))
                     .and_then(Value::as_str)
-                    .unwrap_or(role);
+                    .unwrap_or(role.as_ref());
+                let inner_role = strip_nul(raw_inner_role);
                 let inner_text = extract_search_text(&inner);
                 if !inner_text.trim().is_empty() {
                     out.push(format!("[{inner_role}] {}", inner_text.trim()));
@@ -345,14 +399,21 @@ fn extract_transcript_or_json_text(val: &Value) -> String {
             return out.join("\n\n");
         }
     }
-    if let Some(role) = val.get("role").or_else(|| val.get("source")).and_then(Value::as_str)
-        && let Some(content) = val
+    if let Some(raw_role) = val
+        .get("role")
+        .or_else(|| val.get("source"))
+        .and_then(Value::as_str)
+        && let Some(raw_content) = val
             .get("content")
             .or_else(|| val.get("message"))
             .or_else(|| val.get("text"))
             .and_then(Value::as_str)
     {
-        return format!("[{role}] {}", content.trim());
+        let role = strip_nul(raw_role);
+        let content = strip_nul(raw_content);
+        if !content.trim().is_empty() {
+            return format!("[{role}] {}", content.trim());
+        }
     }
     extract_search_text(val)
 }
@@ -521,5 +582,54 @@ mod tests {
                 .len(),
             4096
         );
+    }
+
+    #[test]
+    fn strips_nul_bytes_from_record_text_and_json() {
+        let rec = json!({
+            "title": "Binary\u{0000}Probe",
+            "bad\u{0000}key": ["alpha\u{0000}beta", { "nested": "ok\u{0000}!" }],
+            "empty_after_strip": "\u{0000}\u{0000}"
+        });
+        let text = extract_search_text(&rec);
+        assert!(!text.contains('\0'));
+        assert!(text.contains("BinaryProbe"));
+        assert!(text.contains("alphabeta"));
+        assert!(text.contains("ok!"));
+
+        let clean = sanitize_json_nuls(&rec);
+        assert!(!json_has_nul(&clean));
+        assert_eq!(clean["title"], "BinaryProbe");
+        assert_eq!(clean["badkey"][0], "alphabeta");
+        assert_eq!(clean["badkey"][1]["nested"], "ok!");
+
+        // Clean JSON borrows without cloning
+        let already_clean = json!({ "title": "Clean" });
+        assert!(matches!(sanitize_json_nuls(&already_clean), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn strips_nul_bytes_from_zstd_atif_jsonl_and_plain_blobs() {
+        // 1. zstd-compressed ATIF JSON containing JSON `\u0000` escapes
+        let atif_raw = r#"{"schema_version":"ATIF-v1.0","steps":[{"source":"user\u0000","message":"find -print0 output: foo\u0000bar"},{"source":"agent","message":"\u0000\u0000"},{"source":"agent","message":"cleaned\u0000response"}]}"#;
+        let atif_zstd = zstd::encode_all(atif_raw.as_bytes(), 3).unwrap();
+        let atif_text = extract_blob_text(&atif_zstd, Some("application/zstd")).unwrap();
+        assert!(!atif_text.contains('\0'));
+        assert!(atif_text.contains("[user] find -print0 output: foobar"));
+        assert!(atif_text.contains("[agent] cleanedresponse"));
+        assert!(!atif_text.contains("[agent] \n"));
+
+        // 2. zstd-compressed JSONL containing JSON `\u0000` escapes
+        let jsonl_raw = "{\"role\":\"user\",\"content\":\"hello\\u0000world\"}\n{\"role\":\"assistant\",\"content\":\"done\\u0000\"}\n";
+        let jsonl_zstd = zstd::encode_all(jsonl_raw.as_bytes(), 3).unwrap();
+        let jsonl_text = extract_blob_text(&jsonl_zstd, Some("application/zstd")).unwrap();
+        assert!(!jsonl_text.contains('\0'));
+        assert!(jsonl_text.contains("[user] helloworld"));
+        assert!(jsonl_text.contains("[assistant] done"));
+
+        // 3. Plain text with raw NUL bytes and NUL-only payload
+        let plain = extract_blob_text(b"line1\0line2\n", Some("text/plain")).unwrap();
+        assert_eq!(plain, "line1line2\n");
+        assert!(extract_blob_text(b"\0\0\0", Some("text/plain")).is_none());
     }
 }
