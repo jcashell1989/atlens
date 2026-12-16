@@ -110,10 +110,14 @@ fn is_boilerplate_key(key: &str) -> bool {
 }
 
 fn is_boilerplate_value(key: Option<&str>, trimmed: &str) -> bool {
-    if key.is_some_and(|k| k.ends_with("Ref") && (trimmed.starts_with("at:") || trimmed.starts_with("at://"))) {
+    if key.is_some_and(|k| {
+        k.ends_with("Ref") && (trimmed.starts_with("at:") || trimmed.starts_with("at://"))
+    }) {
         return true;
     }
-    if (trimmed.starts_with("at:space/") || trimmed.starts_with("at://did:") || trimmed.starts_with("did:plc:"))
+    if (trimmed.starts_with("at:space/")
+        || trimmed.starts_with("at://did:")
+        || trimmed.starts_with("did:plc:"))
         && !trimmed.contains(char::is_whitespace)
     {
         return true;
@@ -287,7 +291,9 @@ fn decompress_with_limit(bytes: &[u8], mime: &str, max_bytes: u64) -> Option<Vec
 /// Decompresses (zstd/gzip) and extracts readable text from text, Markdown, JSON,
 /// JSONL, or ATIF transcript blobs. Returns `None` for binary/non-text blobs.
 pub fn extract_blob_text(bytes: &[u8], mime_type: Option<&str>) -> Option<String> {
-    let mime = mime_type.unwrap_or("application/octet-stream").to_lowercase();
+    let mime = mime_type
+        .unwrap_or("application/octet-stream")
+        .to_lowercase();
 
     // Skip obvious binary media blobs
     if mime.starts_with("image/")
@@ -464,11 +470,22 @@ pub fn extract_role_and_text(val: &Value) -> Option<(String, String)> {
         .or_else(|| obj.get("payload").filter(|v| v.is_object()));
 
     let raw_role = nested
-        .and_then(|n| n.get("role").or_else(|| n.get("source")).and_then(Value::as_str))
-        .or_else(|| obj.get("role").or_else(|| obj.get("source")).and_then(Value::as_str))
+        .and_then(|n| {
+            n.get("role")
+                .or_else(|| n.get("source"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            obj.get("role")
+                .or_else(|| obj.get("source"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| {
             obj.get("type").and_then(Value::as_str).filter(|t| {
-                matches!(*t, "user" | "human" | "assistant" | "agent" | "system" | "tool")
+                matches!(
+                    *t,
+                    "user" | "human" | "assistant" | "agent" | "system" | "tool"
+                )
             })
         })?;
     let role = strip_nul(raw_role).trim().to_string();
@@ -614,10 +631,7 @@ pub fn chunk_text(text: &str, target_chars: usize, overlap_chars: usize) -> Vec<
         if hard_end < chars.len() {
             // Prefer splitting on newline or whitespace within the final 25% of the window
             let search_floor = start + (target_chars * 3) / 4;
-            if let Some(pos) = (search_floor..hard_end)
-                .rev()
-                .find(|&i| chars[i] == '\n')
-            {
+            if let Some(pos) = (search_floor..hard_end).rev().find(|&i| chars[i] == '\n') {
                 end = pos;
             } else if let Some(pos) = (search_floor..hard_end)
                 .rev()
@@ -634,7 +648,10 @@ pub fn chunk_text(text: &str, target_chars: usize, overlap_chars: usize) -> Vec<
         if end >= chars.len() {
             break;
         }
-        let step = end.saturating_sub(start).saturating_sub(overlap_chars).max(1);
+        let step = end
+            .saturating_sub(start)
+            .saturating_sub(overlap_chars)
+            .max(1);
         start += step;
     }
     chunks
@@ -770,7 +787,10 @@ mod tests {
 
         // Clean JSON borrows without cloning
         let already_clean = json!({ "title": "Clean" });
-        assert!(matches!(sanitize_json_nuls(&already_clean), Cow::Borrowed(_)));
+        assert!(matches!(
+            sanitize_json_nuls(&already_clean),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -819,7 +839,8 @@ mod tests {
                 }
             ]
         });
-        let atif_text = extract_blob_text(atif.to_string().as_bytes(), Some("application/json")).unwrap();
+        let atif_text =
+            extract_blob_text(atif.to_string().as_bytes(), Some("application/json")).unwrap();
         assert!(atif_text.contains("[user] Inspect the failing migration"));
         assert!(atif_text.contains("[agent] Checking migrations directory."));
         assert!(atif_text.contains("[tool:bash] ls migrations"));
@@ -874,9 +895,11 @@ mod tests {
                 }
             ]
         });
-        let fallback_text =
-            extract_blob_text(null_fallback.to_string().as_bytes(), Some("application/json"))
-                .unwrap();
+        let fallback_text = extract_blob_text(
+            null_fallback.to_string().as_bytes(),
+            Some("application/json"),
+        )
+        .unwrap();
         assert!(fallback_text.contains("[agent] plain tool output"));
         assert!(fallback_text.contains("nested tool output"));
         assert!(fallback_text.contains("[user] Recovered from text field"));

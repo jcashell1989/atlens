@@ -145,9 +145,10 @@ pub fn validate_token_name(name: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("Token name cannot be empty");
     }
-    if trimmed.chars().any(|c| {
-        c.is_whitespace() || c.is_control() || matches!(c, ':' | ';' | '#' | '\'' | '"')
-    }) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | ';' | '#' | '\'' | '"'))
+    {
         bail!(
             "Invalid token name '{trimmed}': must not contain whitespace, control characters, quotes, ':', ';', or '#'"
         );
@@ -240,7 +241,9 @@ impl TokenVerifier {
         let argon2 = Argon2::default();
         for tok in self.tokens.iter() {
             if let Ok(parsed) = PasswordHash::new(&tok.phc_hash)
-                && argon2.verify_password(raw_token.as_bytes(), &parsed).is_ok()
+                && argon2
+                    .verify_password(raw_token.as_bytes(), &parsed)
+                    .is_ok()
             {
                 let now = Instant::now();
                 if let Ok(mut guard) = self.cache.write() {
@@ -374,9 +377,8 @@ impl SyncHealth {
         if let Ok(guard) = self.inner.read() {
             let stale = guard.interval_secs > 0
                 && guard.last_success_at.is_some_and(|ts| {
-                    let max_age_secs =
-                        i64::try_from(guard.interval_secs.saturating_mul(3).max(60))
-                            .unwrap_or(i64::MAX);
+                    let max_age_secs = i64::try_from(guard.interval_secs.saturating_mul(3).max(60))
+                        .unwrap_or(i64::MAX);
                     (Utc::now() - ts).num_seconds() > max_age_secs
                 });
             let healthy = guard.consecutive_failures == 0 && !stale;
@@ -416,11 +418,7 @@ impl AppState {
             } else {
                 "Missing Bearer token"
             };
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": msg })),
-            )
-                .into_response());
+            return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response());
         };
         match self.verifier.verify_async(raw_token).await {
             VerifyOutcome::Valid(name, scope) => Ok((name, scope)),
@@ -471,10 +469,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -766,12 +761,7 @@ async fn get_record(
 ) -> Result<Response, ApiError> {
     match state
         .store
-        .get_record_optional(
-            q.space.as_deref(),
-            q.did.as_deref(),
-            &q.collection,
-            &q.rkey,
-        )
+        .get_record_optional(q.space.as_deref(), q.did.as_deref(), &q.collection, &q.rkey)
         .await?
     {
         Some(detail) => Ok(Json(detail).into_response()),
@@ -892,7 +882,8 @@ async fn mcp_post(
             }
         }
         single => {
-            match mcp::handle_message(&state.store, allow_sql, state.embedder.as_ref(), single).await
+            match mcp::handle_message(&state.store, allow_sql, state.embedder.as_ref(), single)
+                .await
             {
                 Some(resp) => Ok(Json(resp).into_response()),
                 None => Ok(StatusCode::ACCEPTED.into_response()),
@@ -967,10 +958,7 @@ mod tests {
         assert_eq!(extract_bearer_token(&h), None);
 
         let oversized = format!("Bearer {}", "a".repeat(MAX_BEARER_TOKEN_BYTES + 1));
-        h.insert(
-            "authorization",
-            HeaderValue::from_str(&oversized).unwrap(),
-        );
+        h.insert("authorization", HeaderValue::from_str(&oversized).unwrap());
         assert_eq!(extract_bearer_token(&h), None);
     }
 
@@ -1031,7 +1019,8 @@ mod tests {
     #[test]
     fn parses_tokens_file_with_comments_and_blank_lines() {
         let (_raw, phc) = mint_token().unwrap();
-        let file_content = format!("# Scoped tokens for production\n\nreader:read:{phc}\n# trailing comment\n");
+        let file_content =
+            format!("# Scoped tokens for production\n\nreader:read:{phc}\n# trailing comment\n");
         let parsed = HashedToken::parse_list(&file_content).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "reader");
@@ -1058,6 +1047,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_enforces_auth_scopes_cors_disable_sql_and_mcp_protocol_without_db() {
+        let store = Store::connect_lazy_unreachable_for_test();
+        let read_token =
+            HashedToken::from_plaintext("reader", TokenScope::Read, "read-secret-16").unwrap();
+        let sql_token =
+            HashedToken::from_plaintext("analyst", TokenScope::Sql, "sql-secret-16").unwrap();
+
+        let app = router(
+            AppState {
+                store: store.clone(),
+                enable_sql: false,
+                verifier: TokenVerifier::new(vec![read_token.clone(), sql_token.clone()]),
+                embedder: None,
+                sync_health: None,
+            },
+            &["https://app.example.com".to_string()],
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Public /health and /healthz require no auth
+        let h = client.get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(h.status(), StatusCode::OK);
+        let h_body: Value = h.json().await.unwrap();
+        assert_eq!(h_body["ok"], true);
+
+        // 2. Protected routes reject missing and invalid bearer tokens with 401
+        let unauth = client.get(format!("{base}/status")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let bad_auth = client
+            .get(format!("{base}/status"))
+            .header("authorization", "Bearer wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. CORS preflight & Access-Control-Allow-Origin for configured origin only
+        let cors_ok = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/mcp"))
+            .header("origin", "https://app.example.com")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type, mcp-protocol-version",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            cors_ok
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+
+        let cors_denied = client
+            .get(format!("{base}/healthz"))
+            .header("origin", "https://evil.example.net")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            cors_denied
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+
+        // 4. `read` token is forbidden from POST /sql (403)
+        let read_on_sql = client
+            .post(format!("{base}/sql"))
+            .header("authorization", "Bearer read-secret-16")
+            .json(&json!({"sql": "SELECT 1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_on_sql.status(), StatusCode::FORBIDDEN);
+
+        // 5. `sql` token is blocked when enable_sql = false (403)
+        let sql_disabled = client
+            .post(format!("{base}/sql"))
+            .header("authorization", "Bearer sql-secret-16")
+            .json(&json!({"sql": "SELECT 1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sql_disabled.status(), StatusCode::FORBIDDEN);
+        let sql_disabled_body: Value = sql_disabled.json().await.unwrap();
+        assert!(
+            sql_disabled_body["error"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+
+        // 6. `/mcp` with `read` token: initialize, tools/list (omits sql_query), notification 202,
+        //    invalid protocol version 400, and 2025-06-18 batch rejection 400
+        let mcp_init = client
+            .post(format!("{base}/mcp"))
+            .header("authorization", "Bearer read-secret-16")
+            .header("origin", "https://app.example.com")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_init.status(), StatusCode::OK);
+        assert_eq!(
+            mcp_init
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        let init_body: Value = mcp_init.json().await.unwrap();
+        assert_eq!(init_body["result"]["protocolVersion"], "2025-06-18");
+
+        let mcp_notif = client
+            .post(format!("{base}/mcp"))
+            .header("authorization", "Bearer read-secret-16")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_notif.status(), StatusCode::ACCEPTED);
+
+        let mcp_bad_ver = client
+            .post(format!("{base}/mcp"))
+            .header("authorization", "Bearer read-secret-16")
+            .header("MCP-Protocol-Version", "1999-01-01")
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_bad_ver.status(), StatusCode::BAD_REQUEST);
+
+        let mcp_batch_2025 = client
+            .post(format!("{base}/mcp"))
+            .header("authorization", "Bearer read-secret-16")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!([{"jsonrpc": "2.0", "id": 3, "method": "ping"}]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_batch_2025.status(), StatusCode::BAD_REQUEST);
+
+        let mcp_tools = client
+            .post(format!("{base}/mcp"))
+            .header("authorization", "Bearer read-secret-16")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_tools.status(), StatusCode::OK);
+        let tools_body: Value = mcp_tools.json().await.unwrap();
+        let tools = tools_body["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().all(|t| t["name"] != "sql_query"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn mcp_http_enforces_2025_06_18_header_and_batch_rules_and_optional_record_lookup() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
             return;
@@ -1065,6 +1231,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let sync_health = SyncHealth::new(30);
         sync_health.record_success();
@@ -1145,7 +1312,9 @@ mod tests {
 
         // 5. GET /record without space/did works when unambiguous and returns 404 on miss
         let miss = client
-            .get(format!("{base}/record?collection=org.example.missing&rkey=nope"))
+            .get(format!(
+                "{base}/record?collection=org.example.missing&rkey=nope"
+            ))
             .send()
             .await
             .unwrap();
@@ -1165,7 +1334,15 @@ mod tests {
             sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
         }
         store
-            .upsert_record(space, did, col, rkey, "cid-h1", None, &json!({"title": "HTTP record"}))
+            .upsert_record(
+                space,
+                did,
+                col,
+                rkey,
+                "cid-h1",
+                None,
+                &json!({"title": "HTTP record"}),
+            )
             .await
             .unwrap();
 
@@ -1312,6 +1489,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         // Pick an ephemeral port by binding and dropping a temporary socket, or use port 0 via serve_with_shutdown

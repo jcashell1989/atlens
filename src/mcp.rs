@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::error;
 
 use crate::embed::Embedder;
@@ -13,11 +13,25 @@ pub const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Exposes schema-agnostic discovery, structured + FTS + vector + hybrid RRF search,
 /// aggregations, full record/blob retrieval, and read-only SQL over the PDS vault.
 pub async fn run_stdio(store: Store, enable_sql: bool, embedder: Option<Embedder>) -> Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin).lines();
+    let stdin = BufReader::new(tokio::io::stdin());
+    let stdout = tokio::io::stdout();
+    run_stdio_with_io(stdin, stdout, store, enable_sql, embedder).await
+}
 
-    while let Some(line) = reader.next_line().await? {
+pub async fn run_stdio_with_io<R, W>(
+    reader: R,
+    mut writer: W,
+    store: Store,
+    enable_sql: bool,
+    embedder: Option<Embedder>,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = reader.lines();
+
+    while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -30,13 +44,13 @@ pub async fn run_stdio(store: Store, enable_sql: bool, embedder: Option<Embedder
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {err}") }
                 });
-                write_line(&mut stdout, &resp).await?;
+                write_line(&mut writer, &resp).await?;
                 continue;
             }
         };
 
         if let Some(response) = handle_message(&store, enable_sql, embedder.as_ref(), req).await {
-            write_line(&mut stdout, &response).await?;
+            write_line(&mut writer, &response).await?;
         }
     }
 
@@ -226,11 +240,11 @@ pub async fn handle_message(
     Some(response)
 }
 
-async fn write_line(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<()> {
+async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
-    stdout.write_all(line.as_bytes()).await?;
-    stdout.flush().await?;
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -431,10 +445,7 @@ mod tests {
             );
         }
 
-        let query_tool = tools
-            .iter()
-            .find(|t| t["name"] == "query_records")
-            .unwrap();
+        let query_tool = tools.iter().find(|t| t["name"] == "query_records").unwrap();
         assert!(query_tool["inputSchema"]["properties"]["repo_did"].is_object());
 
         let agg_tool = tools
@@ -446,7 +457,10 @@ mod tests {
         assert!(agg_tool["inputSchema"]["properties"]["until"].is_object());
 
         let get_tool = tools.iter().find(|t| t["name"] == "get_record").unwrap();
-        assert_eq!(get_tool["inputSchema"]["required"], json!(["collection", "rkey"]));
+        assert_eq!(
+            get_tool["inputSchema"]["required"],
+            json!(["collection", "rkey"])
+        );
 
         let sql_tool = tools.iter().find(|t| t["name"] == "sql_query").unwrap();
         assert!(
@@ -462,6 +476,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stdio_framing_handles_initialize_tools_disable_sql_and_errors() {
+        let store = Store::connect_lazy_unreachable_for_test();
+        let input = [
+            "",
+            "not valid json",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sql_query","arguments":{"sql":"SELECT 1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"unknown/method"}"#,
+        ]
+        .join("\n");
+
+        let mut output: Vec<u8> = Vec::new();
+        run_stdio_with_io(input.as_bytes(), &mut output, store.clone(), false, None)
+            .await
+            .unwrap();
+
+        let out_str = String::from_utf8(output).unwrap();
+        let responses: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // 6 responses: blank line skipped, notification emits no response
+        assert_eq!(responses.len(), 6);
+
+        // 1. Parse error (-32700)
+        assert_eq!(responses[0]["error"]["code"], -32700);
+        assert_eq!(responses[0]["id"], Value::Null);
+
+        // 2. initialize negotiates 2025-06-18
+        assert_eq!(responses[1]["id"], 1);
+        assert_eq!(responses[1]["result"]["protocolVersion"], "2025-06-18");
+
+        // 3. tools/list with enable_sql=false omits sql_query
+        assert_eq!(responses[2]["id"], 2);
+        let tools = responses[2]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        assert!(tools.iter().all(|t| t["name"] != "sql_query"));
+
+        // 4. tools/call sql_query with enable_sql=false returns isError
+        assert_eq!(responses[3]["id"], 3);
+        assert_eq!(responses[3]["result"]["isError"], true);
+        assert!(
+            responses[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+
+        // 5. ping succeeds
+        assert_eq!(responses[4]["id"], 4);
+        assert_eq!(responses[4]["result"], json!({}));
+
+        // 6. unknown method returns -32601
+        assert_eq!(responses[5]["id"], 5);
+        assert_eq!(responses[5]["error"]["code"], -32601);
+
+        // Verify tools/list with enable_sql=true includes sql_query
+        let list_enabled = handle_message(
+            &store,
+            true,
+            None,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}),
+        )
+        .await
+        .unwrap();
+        let tools_enabled = list_enabled["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools_enabled.len(), 7);
+        assert!(tools_enabled.iter().any(|t| t["name"] == "sql_query"));
+    }
+
+    #[tokio::test]
     async fn validates_jsonrpc_envelopes_and_get_record_ergonomics() {
         let Ok(url) = std::env::var("DATABASE_URL") else {
             return;
@@ -469,6 +557,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
 
         // 1. Invalid JSON-RPC envelopes must return -32600 instead of None

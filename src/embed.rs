@@ -206,4 +206,98 @@ mod tests {
         .unwrap();
         assert_eq!(with["dimensions"], 1024);
     }
+
+    #[tokio::test]
+    async fn mock_embedder_sends_auth_sorts_indices_and_validates_responses() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            response::{IntoResponse, Response},
+            routing::post,
+        };
+        use serde_json::{Value, json};
+
+        async fn mock_embeddings(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer test-embed-key" {
+                return (StatusCode::UNAUTHORIZED, "missing bearer").into_response();
+            }
+            let inputs: Vec<String> = body["input"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+
+            if inputs.first().map(String::as_str) == Some("trigger-500") {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "upstream failure").into_response();
+            }
+            if inputs.first().map(String::as_str) == Some("trigger-mismatch") {
+                return Json(json!({
+                    "data": [{ "index": 0, "embedding": [1.0, 0.0, 0.0] }]
+                }))
+                .into_response();
+            }
+            if inputs.first().map(String::as_str) == Some("trigger-empty") {
+                return Json(json!({
+                    "data": [{ "index": 0, "embedding": [] }]
+                }))
+                .into_response();
+            }
+
+            assert_eq!(body["model"], "mock-embed-v1");
+            assert_eq!(body["dimensions"], 3);
+            // Return out-of-order indices to verify Embedder sorts by `index`
+            Json(json!({
+                "data": [
+                    { "index": 1, "embedding": [0.0, 1.0, 0.0] },
+                    { "index": 0, "embedding": [1.0, 0.0, 0.0] }
+                ]
+            }))
+            .into_response()
+        }
+
+        let app = Router::new().route("/v1/embeddings", post(mock_embeddings));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let emb = Embedder::new(
+            &format!("http://{addr}/v1"),
+            "mock-embed-v1",
+            Some("test-embed-key".to_string()),
+        )
+        .unwrap()
+        .with_dimensions(Some(3));
+
+        let vecs = emb
+            .embed_batch(&["first".to_string(), "second".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(vecs, vec![vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]]);
+
+        let err_500 = emb.embed_one("trigger-500").await.unwrap_err();
+        assert!(err_500.to_string().contains("500"));
+
+        let err_mismatch = emb
+            .embed_batch(&["trigger-mismatch".to_string(), "second".to_string()])
+            .await
+            .unwrap_err();
+        assert!(err_mismatch.to_string().contains("returned 1 vectors"));
+
+        let err_empty = emb.embed_one("trigger-empty").await.unwrap_err();
+        assert!(
+            err_empty
+                .to_string()
+                .contains("invalid vector dimensionality")
+        );
+
+        server.abort();
+    }
 }

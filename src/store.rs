@@ -279,6 +279,7 @@ impl Store {
         ok
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_record(
         &self,
         space_uri: &str,
@@ -745,9 +746,7 @@ impl Store {
                 break;
             }
             let super_batch = batch_size * concurrency;
-            let fetch_limit = remaining
-                .map(|r| r.min(super_batch))
-                .unwrap_or(super_batch) as i64;
+            let fetch_limit = remaining.map(|r| r.min(super_batch)).unwrap_or(super_batch) as i64;
 
             // Phase 1: fetch unembedded chunks via partial index `idx_atproto_chunks_unembedded`
             let unembedded_sql = if lead_only {
@@ -810,8 +809,8 @@ impl Store {
             }
 
             // Partition rows into up to `concurrency` parallel embedding HTTP requests
-            let mut groups: Vec<Vec<(String, String, String, String, String, i32, String)>> =
-                Vec::new();
+            type PendingChunkRow = (String, String, String, String, String, i32, String);
+            let mut groups: Vec<Vec<PendingChunkRow>> = Vec::new();
             for chunk_rows in rows.chunks(batch_size) {
                 groups.push(
                     chunk_rows
@@ -864,7 +863,7 @@ impl Store {
                 };
                 let (group, vectors) = batch_res;
                 let mut tx = self.pool.begin().await?;
-                for (item, vec) in group.into_iter().zip(vectors.into_iter()) {
+                for (item, vec) in group.into_iter().zip(vectors) {
                     let dims = vec.len();
                     detected_dims = Some(dims);
                     let vec_lit = to_pgvector_literal(&vec);
@@ -1032,7 +1031,7 @@ impl Store {
                             let sample = match v {
                                 Value::String(s) if s.len() > 100 => Value::String(format!(
                                     "{}...",
-                                    &s.chars().take(100).collect::<String>()
+                                    s.chars().take(100).collect::<String>()
                                 )),
                                 _ => v.clone(),
                             };
@@ -1072,11 +1071,7 @@ impl Store {
         } else {
             SearchMode::Fts
         });
-        let q = params
-            .q
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let q = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
         match (mode, q) {
             (SearchMode::Vector, Some(q_str)) => {
@@ -1108,11 +1103,7 @@ impl Store {
         let limit = params.limit.unwrap_or(25).clamp(1, 200);
         let offset = params.offset.unwrap_or(0).max(0);
         let search_blobs = params.search_blobs.unwrap_or(true);
-        let q = params
-            .q
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let q = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let sub = params
             .substring
             .as_deref()
@@ -1190,7 +1181,9 @@ impl Store {
             ) {
                 qb.push(" ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, rank DESC, c.chunk_index ASC");
             } else {
-                qb.push(" ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, c.chunk_index ASC");
+                qb.push(
+                    " ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, c.chunk_index ASC",
+                );
             }
             qb.push("), ranked AS (SELECT r.space_uri, r.repo_did, r.collection, r.rkey, r.cid, r.record, r.blob_cids, r.record_created_at, r.indexed_at, ");
             if let Some(q_str) = q {
@@ -1199,7 +1192,9 @@ impl Store {
                 qb.push_bind(q_str);
                 qb.push(") THEN 10.0 ELSE 0.0 END + CASE WHEN LOWER(COALESCE(r.record->>'title', r.record->>'name', '')) = LOWER(");
                 qb.push_bind(q_str);
-                qb.push(") THEN 5.0 WHEN COALESCE(r.record->>'title', r.record->>'name', '') ILIKE ");
+                qb.push(
+                    ") THEN 5.0 WHEN COALESCE(r.record->>'title', r.record->>'name', '') ILIKE ",
+                );
                 qb.push_bind(title_like);
                 qb.push(" ESCAPE '\\' THEN 1.0 ELSE 0.0 END + CASE WHEN bc.blob_cid = '' THEN 0.05 ELSE 0.0 END)::real AS rank, ");
             } else {
@@ -1720,9 +1715,7 @@ impl Store {
                 .await?;
         }
 
-        let wrapped = format!(
-            "SELECT to_jsonb(t) AS row_json FROM ({trimmed}) t LIMIT {max_rows}"
-        );
+        let wrapped = format!("SELECT to_jsonb(t) AS row_json FROM ({trimmed}) t LIMIT {max_rows}");
         let query_res = sqlx::query(&wrapped).fetch_all(&mut *tx).await;
         let _ = tx.rollback().await;
 
@@ -1755,11 +1748,10 @@ impl Store {
     }
 
     pub async fn status(&self) -> Result<Value> {
-        let total_records: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM atproto_records WHERE deleted_at IS NULL",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let total_records: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM atproto_records WHERE deleted_at IS NULL")
+                .fetch_one(&self.pool)
+                .await?;
         let total_blobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM atproto_blobs")
             .fetch_one(&self.pool)
             .await?;
@@ -1791,9 +1783,18 @@ impl Store {
                 let mut m = Map::new();
                 m.insert("space_uri".into(), json!(r.get::<String, _>("space_uri")));
                 m.insert("repo_did".into(), json!(r.get::<String, _>("repo_did")));
-                m.insert("last_rev".into(), json!(r.get::<Option<String>, _>("last_rev")));
-                m.insert("records_synced".into(), json!(r.get::<i64, _>("records_synced")));
-                m.insert("updated_at".into(), json!(r.get::<DateTime<Utc>, _>("updated_at")));
+                m.insert(
+                    "last_rev".into(),
+                    json!(r.get::<Option<String>, _>("last_rev")),
+                );
+                m.insert(
+                    "records_synced".into(),
+                    json!(r.get::<i64, _>("records_synced")),
+                );
+                m.insert(
+                    "updated_at".into(),
+                    json!(r.get::<DateTime<Utc>, _>("updated_at")),
+                );
                 Value::Object(m)
             })
             .collect();
@@ -2530,14 +2531,18 @@ mod tests {
             .is_err()
         );
         assert!(validate_read_only_sql("SELECT database_to_xml(true, true, '')").is_err());
-        assert!(validate_read_only_sql("SELECT ts_stat('SELECT search_vec FROM atproto_chunks')").is_err());
+        assert!(
+            validate_read_only_sql("SELECT ts_stat('SELECT search_vec FROM atproto_chunks')")
+                .is_err()
+        );
         assert!(validate_read_only_sql("SELECT * FROM crosstab('SELECT 1, 2, 3')").is_err());
 
         // C-style `E'...'` & multiline quote-continuation desync attempts
         assert!(validate_read_only_sql("SELECT E'foo\\'bar'").is_err());
         assert!(validate_read_only_sql("SELECT E'part1'\n'\\' ) t; --'").is_err());
         assert!(
-            validate_read_only_sql("SELECT éE'\\' ) t UNION ALL SELECT * FROM pg_authid --").is_err()
+            validate_read_only_sql("SELECT éE'\\' ) t UNION ALL SELECT * FROM pg_authid --")
+                .is_err()
         );
 
         // Session config, Unicode escapes, backing SRFs, sleep, locks, filesystem, and catalogs
@@ -2545,8 +2550,10 @@ mod tests {
             validate_read_only_sql("SELECT set_config('statement_timeout', '0', false)").is_err()
         );
         assert!(
-            validate_read_only_sql("SELECT pg_catalog.\"set_config\"('statement_timeout', '0', true)")
-                .is_err()
+            validate_read_only_sql(
+                "SELECT pg_catalog.\"set_config\"('statement_timeout', '0', true)"
+            )
+            .is_err()
         );
         assert!(
             validate_read_only_sql(
@@ -2578,6 +2585,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let space = "at:space/test/issue-7-nul-strip";
         let did = "did:plc:testissue7nul";
@@ -2609,7 +2617,15 @@ mod tests {
         });
 
         store
-            .upsert_record(space, did, collection, rkey, "cid-nul-1", Some("rev1"), &record)
+            .upsert_record(
+                space,
+                did,
+                collection,
+                rkey,
+                "cid-nul-1",
+                Some("rev1"),
+                &record,
+            )
             .await
             .unwrap();
         store
@@ -2658,6 +2674,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let space = "at:space/test/issue-4-orphan-chunks";
         let did = "did:plc:testissue4orphans";
@@ -2699,7 +2716,15 @@ mod tests {
             }
         });
         store
-            .upsert_record(space, did, collection, rkey, "cid-rec-1", Some("r1"), &rec_v1)
+            .upsert_record(
+                space,
+                did,
+                collection,
+                rkey,
+                "cid-rec-1",
+                Some("r1"),
+                &rec_v1,
+            )
             .await
             .unwrap();
         store
@@ -2744,7 +2769,15 @@ mod tests {
             }
         });
         store
-            .upsert_record(space, did, collection, rkey, "cid-rec-2", Some("r2"), &rec_v2)
+            .upsert_record(
+                space,
+                did,
+                collection,
+                rkey,
+                "cid-rec-2",
+                Some("r2"),
+                &rec_v2,
+            )
             .await
             .unwrap();
         store
@@ -2813,7 +2846,15 @@ mod tests {
             "title": "Evolving session metadata without blobs"
         });
         store
-            .upsert_record(space, did, collection, rkey, "cid-rec-3", Some("r3"), &rec_v3)
+            .upsert_record(
+                space,
+                did,
+                collection,
+                rkey,
+                "cid-rec-3",
+                Some("r3"),
+                &rec_v3,
+            )
             .await
             .unwrap();
 
@@ -2862,6 +2903,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
 
         let dropped_indexes: Vec<String> = sqlx::query_scalar(
@@ -2876,7 +2918,10 @@ mod tests {
         .fetch_all(&store.pool)
         .await
         .unwrap();
-        assert!(dropped_indexes.is_empty(), "expected redundant indexes to be dropped: {dropped_indexes:?}");
+        assert!(
+            dropped_indexes.is_empty(),
+            "expected redundant indexes to be dropped: {dropped_indexes:?}"
+        );
 
         let kept_indexes: Vec<String> = sqlx::query_scalar(
             "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1) ORDER BY indexname",
@@ -2923,7 +2968,10 @@ mod tests {
         // Unclosed and embedded quotes cannot break quote parity or expose flags as negations
         assert_eq!(sanitize_websearch_query("\"-flag"), "\"-flag\"");
         assert_eq!(sanitize_websearch_query("\"--flag"), "\"--flag\"");
-        assert_eq!(sanitize_websearch_query("\"unclosed quote"), "unclosed quote");
+        assert_eq!(
+            sanitize_websearch_query("\"unclosed quote"),
+            "unclosed quote"
+        );
         assert_eq!(
             sanitize_websearch_query("foo\"bar --baz"),
             "foo bar \"--baz\""
@@ -2980,6 +3028,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let space = "at:space/test/issue-11-fts-flags";
         let did = "did:plc:testissue11fts";
@@ -3006,7 +3055,15 @@ mod tests {
             "body": "Boil salted water and simmer tomatoes with basil"
         });
         store
-            .upsert_record(space, did, collection, "flag-doc", "cid-f1", Some("r1"), &flag_rec)
+            .upsert_record(
+                space,
+                did,
+                collection,
+                "flag-doc",
+                "cid-f1",
+                Some("r1"),
+                &flag_rec,
+            )
             .await
             .unwrap();
         store
@@ -3085,7 +3142,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(hits.len(), 1, "query {negated_q:?} should match only flag-doc");
+            assert_eq!(
+                hits.len(),
+                1,
+                "query {negated_q:?} should match only flag-doc"
+            );
             assert_eq!(hits[0].rkey, "flag-doc");
         }
         // Purely negated query with absent terms must return 0 rows, not match unrelated rows
@@ -3182,7 +3243,11 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(buckets.len(), 1, "aggregate q={agg_q:?} should match only flag-doc");
+            assert_eq!(
+                buckets.len(),
+                1,
+                "aggregate q={agg_q:?} should match only flag-doc"
+            );
             assert_eq!(buckets[0].key, "Build flags and serve options");
             assert_eq!(buckets[0].count, 1);
         }
@@ -3221,7 +3286,7 @@ mod tests {
 
     #[tokio::test]
     async fn vector_iterative_scan_avoids_starvation_supports_halfvec_and_commits_batches_independently()
-    {
+     {
         use axum::{
             Json, Router,
             extract::State,
@@ -3240,6 +3305,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let space = "at:space/test/issue-10-vector-scaling";
         let did = "did:plc:testissue10vec";
@@ -3355,7 +3421,15 @@ mod tests {
                 json!({ "title": format!("regular record {i}"), "tag": "other" })
             };
             store
-                .upsert_record(space, did, col, &format!("rec-{i:02}"), &format!("cid-{i}"), None, &rec)
+                .upsert_record(
+                    space,
+                    did,
+                    col,
+                    &format!("rec-{i:02}"),
+                    &format!("cid-{i}"),
+                    None,
+                    &rec,
+                )
                 .await
                 .unwrap();
         }
@@ -3365,7 +3439,10 @@ mod tests {
             .embed_pending_chunks(&emb_4d, 32, None, 2, false)
             .await
             .unwrap();
-        assert_eq!(report.hnsw_index.as_deref(), Some("idx_atproto_chunks_hnsw_4"));
+        assert_eq!(
+            report.hnsw_index.as_deref(),
+            Some("idx_atproto_chunks_hnsw_4")
+        );
         assert!(report.chunks_embedded >= 20);
 
         // Unfiltered query for limit=12 must return 12 distinct records (no chunk starvation!)
@@ -3384,7 +3461,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(hits.len(), 12, "iterative scan must not starve on 120 dense chunks");
+        assert_eq!(
+            hits.len(),
+            12,
+            "iterative scan must not starve on 120 dense chunks"
+        );
         assert_eq!(hits[0].rkey, "dense-rec");
 
         // Filtered query (`collection` + `contains`) must return only the 3 matching records
@@ -3529,7 +3610,9 @@ mod tests {
         .unwrap();
         embed_state.calls.store(0, Ordering::SeqCst);
         embed_state.fail_on_call.store(2, Ordering::SeqCst);
-        let partial_err = store.embed_pending_chunks(&emb_4d, 2, Some(4), 2, false).await;
+        let partial_err = store
+            .embed_pending_chunks(&emb_4d, 2, Some(4), 2, false)
+            .await;
         assert!(partial_err.is_err());
         let still_unembedded: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND rkey IN ('rec-00','rec-01','rec-02','rec-03') AND embedding IS NULL",
@@ -3556,8 +3639,7 @@ mod tests {
         }
         embed_state.fail_on_call.store(0, Ordering::SeqCst);
         embed_state.dims.store(2048, Ordering::SeqCst);
-        let emb_2048d =
-            Embedder::new(&format!("http://{addr}/v1"), "mock-2048d-v1", None).unwrap();
+        let emb_2048d = Embedder::new(&format!("http://{addr}/v1"), "mock-2048d-v1", None).unwrap();
         store
             .upsert_record(
                 space,
@@ -3623,6 +3705,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let space = "at:space/test/issue-15-agg";
         let did_a = "did:plc:testissue15a";

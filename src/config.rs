@@ -123,10 +123,8 @@ mod tests {
 
         assert!(database_url_from_sources(Some("  ".to_string()), env_map).is_err());
         assert_eq!(
-            database_url_from_sources(
-                Some("".to_string()),
-                |k| (k == "DATABASE_URL").then(|| " postgres://localhost/atlens ".to_string())
-            )
+            database_url_from_sources(Some("".to_string()), |k| (k == "DATABASE_URL")
+                .then(|| " postgres://localhost/atlens ".to_string()))
             .unwrap(),
             "postgres://localhost/atlens"
         );

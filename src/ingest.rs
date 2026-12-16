@@ -42,10 +42,7 @@ pub struct PushSessionResult {
 /// Reads a coding-agent session file (ATIF JSON, JSONL, or Markdown), applies
 /// baseline secret redaction, compresses the transcript with zstd, uploads it as
 /// a Space blob, and writes a session record into the PDS.
-pub async fn push_session(
-    pds: &PdsClient,
-    args: &PushSessionArgs,
-) -> Result<PushSessionResult> {
+pub async fn push_session(pds: &PdsClient, args: &PushSessionArgs) -> Result<PushSessionResult> {
     let repo_did = pds
         .did
         .as_deref()
@@ -190,9 +187,17 @@ struct TranscriptAnalysis {
 }
 
 enum RedactedTranscript {
-    Json { serialized: String, value: Value },
-    Jsonl { serialized: String, values: Vec<Value> },
-    Plain { text: String },
+    Json {
+        serialized: String,
+        value: Value,
+    },
+    Jsonl {
+        serialized: String,
+        values: Vec<Value>,
+    },
+    Plain {
+        text: String,
+    },
 }
 
 impl RedactedTranscript {
@@ -585,9 +590,7 @@ fn contains_jwt(line: &str) -> bool {
     while let Some(pos) = rest.find("eyJ") {
         let candidate_start = &rest[pos..];
         let token_end = candidate_start
-            .find(|c: char| {
-                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            })
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
             .unwrap_or(candidate_start.len());
         let token = &candidate_start[..token_end];
         let mut parts = token.split('.');
@@ -602,11 +605,7 @@ fn contains_jwt(line: &str) -> bool {
             return true;
         }
         // Advance past the current dot-delimited segment (or entire non-JWT run) to avoid O(N^2) rescanning
-        let step = token
-            .find('.')
-            .map(|d| d + 1)
-            .unwrap_or(token_end)
-            .max(3);
+        let step = token.find('.').map(|d| d + 1).unwrap_or(token_end).max(3);
         rest = &candidate_start[step..];
     }
     false
@@ -668,12 +667,9 @@ fn looks_like_secret_line(line: &str) -> bool {
         return true;
     }
     // Case-sensitive cloud / package-registry key prefixes
-    if contains_prefixed_token(
-        line,
-        "AKIA",
-        16,
-        |c| c.is_ascii_uppercase() || c.is_ascii_digit(),
-    ) || contains_prefixed_token(line, "AIza", 20, |c| {
+    if contains_prefixed_token(line, "AKIA", 16, |c| {
+        c.is_ascii_uppercase() || c.is_ascii_digit()
+    }) || contains_prefixed_token(line, "AIza", 20, |c| {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
     }) || contains_prefixed_token(line, "hf_", 24, |c| c.is_ascii_alphabetic())
         || contains_prefixed_token(line, "npm_", 24, |c| c.is_ascii_alphanumeric())
@@ -777,7 +773,10 @@ mod tests {
         assert_eq!(analysis.message_count, 2);
         assert_eq!(analysis.user_count, 1);
         assert_eq!(analysis.assistant_count, 1);
-        assert_eq!(analysis.inferred_title.as_deref(), Some("Check proxy policy"));
+        assert_eq!(
+            analysis.inferred_title.as_deref(),
+            Some("Check proxy policy")
+        );
     }
 
     #[test]
@@ -828,10 +827,8 @@ mod tests {
 
     #[test]
     fn canonicalizes_relative_and_absolute_paths_to_same_rkey() {
-        let tmp = std::env::temp_dir().join(format!(
-            "atlens-issue-9-canon-{}.jsonl",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("atlens-issue-9-canon-{}.jsonl", std::process::id()));
         fs::write(&tmp, "{\"role\":\"user\",\"content\":\"hi\"}\n").unwrap();
         let abs_canon = canonicalize_session_path(&tmp);
         let rel_with_dots = tmp
@@ -871,8 +868,8 @@ mod tests {
         assert_eq!(ts_sec, ts_ms);
         assert_eq!(ts_ms, ts_us);
 
-        let ts_float_edge = parse_timestamp_value(&serde_json::json!(1_733_047_200.9999999999_f64))
-            .unwrap();
+        let ts_float_edge =
+            parse_timestamp_value(&serde_json::json!(1_733_047_200.9999999999_f64)).unwrap();
         assert!(!ts_float_edge.to_rfc3339().contains(":60"));
 
         // Out-of-range numbers (small integers, nanoseconds) are rejected
@@ -997,7 +994,8 @@ mod tests {
         let multi_url = "Fetched https://example.com/ok then pushed https://user:second_url_secret@git.example.com/repo";
         assert!(!basic_redact(multi_url).contains("second_url_secret"));
 
-        let dpop_and_basic = "Authorization: DPoP dpop_proof_token\nAuthorization: Basic dXNlcjpwYXNz";
+        let dpop_and_basic =
+            "Authorization: DPoP dpop_proof_token\nAuthorization: Basic dXNlcjpwYXNz";
         let out_auth = basic_redact(dpop_and_basic);
         assert!(!out_auth.contains("dpop_proof_token"));
         assert!(!out_auth.contains("dXNlcjpwYXNz"));

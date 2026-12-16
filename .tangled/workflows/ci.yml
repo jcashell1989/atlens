@@ -8,10 +8,14 @@ dependencies:
   nixpkgs:
     - rustc
     - cargo
+    - clippy
+    - rustfmt
     - gcc
     - pkg-config
 
 steps:
-  - name: "Check and test"
+  - name: "Format, lint, and test"
     command: |
+      cargo fmt --check
+      cargo clippy --all-targets --locked -- -D warnings
       cargo test --locked --verbose

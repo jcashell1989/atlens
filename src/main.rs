@@ -403,7 +403,8 @@ async fn main() -> Result<()> {
             interval_secs,
         } => {
             let db_url = database_url(cli.database_url)?;
-            let creds = PdsCredentials::from_env_or_args(cli.pds_url, cli.identifier, cli.password)?;
+            let creds =
+                PdsCredentials::from_env_or_args(cli.pds_url, cli.identifier, cli.password)?;
             let store = Store::connect(&db_url).await?;
             let mut pds = PdsClient::new(&creds.pds_url)?;
             pds.login(&creds.identifier, &creds.password).await?;
@@ -592,7 +593,9 @@ async fn main() -> Result<()> {
                         info!("Background embedding task stopped cleanly");
                     }));
                 } else {
-                    error!("--embed-interval-secs enabled, but --embed-url / EMBED_URL is not configured");
+                    error!(
+                        "--embed-interval-secs enabled, but --embed-url / EMBED_URL is not configured"
+                    );
                 }
             }
 
@@ -816,7 +819,8 @@ async fn main() -> Result<()> {
             if space.is_empty() {
                 anyhow::bail!("Missing target space URI (--space or PDS_PERSONAL_SPACE)");
             }
-            let creds = PdsCredentials::from_env_or_args(cli.pds_url, cli.identifier, cli.password)?;
+            let creds =
+                PdsCredentials::from_env_or_args(cli.pds_url, cli.identifier, cli.password)?;
             let mut pds = PdsClient::new(&creds.pds_url)?;
             pds.login(&creds.identifier, &creds.password).await?;
             let res = push_session(
@@ -1018,14 +1022,9 @@ mod tests {
             _ => panic!("expected Serve command"),
         }
 
-        let sync_cli = Cli::try_parse_from([
-            "atlens",
-            "sync",
-            "--no-public",
-            "--max-blob-bytes",
-            "8192",
-        ])
-        .unwrap();
+        let sync_cli =
+            Cli::try_parse_from(["atlens", "sync", "--no-public", "--max-blob-bytes", "8192"])
+                .unwrap();
         match sync_cli.command {
             Commands::Sync { sync_args, .. } => {
                 let opts = sync_args.to_sync_options();

@@ -378,7 +378,9 @@ impl PdsClient {
                 if attempt == 0 {
                     let msg = String::from_utf8_lossy(&bytes);
                     if is_expired_token(status, &msg) {
-                        warn!("PDS access token expired during blob fetch; refreshing session and retrying");
+                        warn!(
+                            "PDS access token expired during blob fetch; refreshing session and retrying"
+                        );
                         self.refresh_session().await?;
                         continue;
                     }
@@ -401,7 +403,9 @@ impl PdsClient {
             }
             let url = self.endpoint("com.atproto.space.listSpaces", &query)?;
             let (status, text) = self
-                .send_authed_text(|http, auth| Ok(http.get(url.clone()).header("authorization", auth)))
+                .send_authed_text(|http, auth| {
+                    Ok(http.get(url.clone()).header("authorization", auth))
+                })
                 .await
                 .context("listSpaces HTTP request failed")?;
             if is_xrpc_not_supported(status, &text) {
@@ -441,7 +445,10 @@ impl PdsClient {
         }
         let (status, text) = self
             .send_authed_text(|http, auth| {
-                Ok(http.post(url.clone()).header("authorization", auth).json(&body))
+                Ok(http
+                    .post(url.clone())
+                    .header("authorization", auth)
+                    .json(&body))
             })
             .await?;
         if !status.is_success() {
@@ -463,11 +470,8 @@ impl PdsClient {
         limit: usize,
     ) -> Result<ListRepoOpsResponse> {
         let limit_str = limit.to_string();
-        let mut query: Vec<(&str, &str)> = vec![
-            ("space", space),
-            ("repo", repo),
-            ("limit", &limit_str),
-        ];
+        let mut query: Vec<(&str, &str)> =
+            vec![("space", space), ("repo", repo), ("limit", &limit_str)];
         if let Some(s) = since {
             query.push(("since", s));
         }
@@ -542,7 +546,10 @@ impl PdsClient {
         });
         let (status, text) = self
             .send_authed_text(|http, auth| {
-                Ok(http.post(url.clone()).header("authorization", auth).json(&body))
+                Ok(http
+                    .post(url.clone())
+                    .header("authorization", auth)
+                    .json(&body))
             })
             .await?;
         if !status.is_success() {
@@ -646,8 +653,8 @@ impl PdsClient {
         if !status.is_success() {
             bail!("sync.getLatestCommit failed ({status}): {text}");
         }
-        let parsed: LatestCommitResponse = serde_json::from_str(&text)
-            .context("Failed to parse sync.getLatestCommit response")?;
+        let parsed: LatestCommitResponse =
+            serde_json::from_str(&text).context("Failed to parse sync.getLatestCommit response")?;
         if parsed.rev.trim().is_empty() {
             warn!("sync.getLatestCommit returned empty rev; falling back to collection listing");
             return Ok(None);
@@ -698,10 +705,7 @@ impl PdsClient {
         cid: &str,
         max_bytes: usize,
     ) -> Result<Option<(Option<String>, Vec<u8>)>> {
-        let url = self.endpoint(
-            "com.atproto.sync.getBlob",
-            &[("did", repo), ("cid", cid)],
-        )?;
+        let url = self.endpoint("com.atproto.sync.getBlob", &[("did", repo), ("cid", cid)])?;
         let resp = self.http.get(url).send().await?;
         let status = resp.status();
         let mime = resp
@@ -754,5 +758,237 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             r#"{"error":"AuthMissing"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn mock_pds_handles_token_refresh_space_fallbacks_and_blob_limits() {
+        use axum::{
+            Json, Router,
+            extract::{Query, State},
+            http::{HeaderMap, StatusCode},
+            response::{IntoResponse, Response},
+            routing::{get, post},
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone)]
+        struct MockState {
+            refresh_calls: Arc<AtomicUsize>,
+            repo_upload_calls: Arc<AtomicUsize>,
+            list_spaces_unsupported: Arc<AtomicBool>,
+        }
+
+        async fn create_session() -> Json<Value> {
+            Json(json!({
+                "did": "did:plc:mockpds16",
+                "handle": "mock.test",
+                "accessJwt": "expired-token-1",
+                "refreshJwt": "refresh-token-1"
+            }))
+        }
+
+        async fn refresh_session(State(st): State<MockState>, headers: HeaderMap) -> Response {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer refresh-token-1" {
+                return (StatusCode::UNAUTHORIZED, "bad refresh token").into_response();
+            }
+            st.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            Json(json!({
+                "did": "did:plc:mockpds16",
+                "handle": "mock.test",
+                "accessJwt": "fresh-token-2",
+                "refreshJwt": "refresh-token-2"
+            }))
+            .into_response()
+        }
+
+        async fn list_spaces(State(st): State<MockState>, headers: HeaderMap) -> Response {
+            if st.list_spaces_unsupported.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"XRPCNotSupported","message":"Spaces disabled"}"#,
+                )
+                    .into_response();
+            }
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "Bearer expired-token-1" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"ExpiredToken","message":"Token has expired"}"#,
+                )
+                    .into_response();
+            }
+            if auth != "Bearer fresh-token-2" {
+                return (StatusCode::UNAUTHORIZED, "unexpected bearer").into_response();
+            }
+            Json(json!({
+                "spaces": [
+                    { "space": "at:space/did:plc:mockpds16/org.example/vault", "repoRev": "r1" }
+                ]
+            }))
+            .into_response()
+        }
+
+        async fn space_upload_blob() -> Response {
+            (StatusCode::NOT_FOUND, "XRPCNotSupported").into_response()
+        }
+
+        async fn repo_upload_blob(State(st): State<MockState>, headers: HeaderMap) -> Response {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer fresh-token-2" {
+                return (StatusCode::UNAUTHORIZED, "bad auth").into_response();
+            }
+            st.repo_upload_calls.fetch_add(1, Ordering::SeqCst);
+            Json(json!({
+                "blob": {
+                    "$type": "blob",
+                    "ref": { "$link": "bafkreifallback" },
+                    "mimeType": "text/plain",
+                    "size": 5
+                }
+            }))
+            .into_response()
+        }
+
+        async fn get_space_blob(
+            headers: HeaderMap,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Response {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer fresh-token-2" {
+                return (StatusCode::UNAUTHORIZED, "bad auth").into_response();
+            }
+            match params.get("cid").map(String::as_str) {
+                Some("cid-small") => {
+                    (StatusCode::OK, [("content-type", "text/plain")], "hello").into_response()
+                }
+                Some("cid-large") => (
+                    StatusCode::OK,
+                    [("content-type", "text/plain")],
+                    "X".repeat(256),
+                )
+                    .into_response(),
+                _ => (StatusCode::NOT_FOUND, "missing").into_response(),
+            }
+        }
+
+        let st = MockState {
+            refresh_calls: Arc::new(AtomicUsize::new(0)),
+            repo_upload_calls: Arc::new(AtomicUsize::new(0)),
+            list_spaces_unsupported: Arc::new(AtomicBool::new(false)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/xrpc/com.atproto.server.createSession",
+                post(create_session),
+            )
+            .route(
+                "/xrpc/com.atproto.server.refreshSession",
+                post(refresh_session),
+            )
+            .route("/xrpc/com.atproto.space.listSpaces", get(list_spaces))
+            .route(
+                "/xrpc/com.atproto.space.uploadBlob",
+                post(space_upload_blob),
+            )
+            .route("/xrpc/com.atproto.repo.uploadBlob", post(repo_upload_blob))
+            .route("/xrpc/com.atproto.space.getBlob", get(get_space_blob))
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut pds = PdsClient::new(&format!("http://{addr}")).unwrap();
+        let session = pds.login("mock.test", "pw").await.unwrap();
+        assert_eq!(session.did, "did:plc:mockpds16");
+
+        // 1. ExpiredToken triggers refreshSession and succeeds on retry
+        let spaces = pds.list_spaces().await.unwrap();
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(st.refresh_calls.load(Ordering::SeqCst), 1);
+
+        // 2. XRPCNotSupported gracefully returns empty Vec
+        st.list_spaces_unsupported.store(true, Ordering::SeqCst);
+        assert!(pds.list_spaces().await.unwrap().is_empty());
+
+        // 3. upload_space_blob 404 falls back to repo.uploadBlob
+        let blob = pds
+            .upload_space_blob(
+                "at:space/did:plc:mockpds16/org.example/vault",
+                b"hello".to_vec(),
+                "text/plain",
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob["ref"]["$link"], "bafkreifallback");
+        assert_eq!(st.repo_upload_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Blob size limits enforced for both Content-Length and chunked streams
+        let small = pds
+            .get_space_blob(
+                "at:space/did:plc:mockpds16/org.example/vault",
+                "did:plc:mockpds16",
+                "cid-small",
+                32,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(small.0.as_deref(), Some("text/plain"));
+        assert_eq!(small.1, b"hello");
+
+        let too_big_cl = pds
+            .get_space_blob(
+                "at:space/did:plc:mockpds16/org.example/vault",
+                "did:plc:mockpds16",
+                "cid-large",
+                64,
+            )
+            .await
+            .unwrap();
+        assert!(too_big_cl.is_none());
+
+        // Serve a Transfer-Encoding: chunked response without Content-Length to exercise
+        // incremental streaming size enforcement in read_bounded_bytes.
+        let chunk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunk_addr = chunk_listener.local_addr().unwrap();
+        let chunk_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = chunk_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let chunk = "a".repeat(64);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n{chunk}\r\n40\r\n{chunk}\r\n40\r\n{chunk}\r\n0\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let chunk_pds = PdsClient::new(&format!("http://{chunk_addr}")).unwrap();
+        let too_big_stream = chunk_pds
+            .get_public_blob("did:plc:mockpds16", "cid-stream-large", 100)
+            .await
+            .unwrap();
+        assert!(too_big_stream.is_none());
+
+        chunk_server.abort();
+        server.abort();
     }
 }

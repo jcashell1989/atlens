@@ -60,11 +60,7 @@ enum BlobFetchOutcome {
     AlreadyExists,
 }
 
-pub async fn sync_once(
-    pds: &PdsClient,
-    store: &Store,
-    opts: &SyncOptions,
-) -> Result<SyncReport> {
+pub async fn sync_once(pds: &PdsClient, store: &Store, opts: &SyncOptions) -> Result<SyncReport> {
     let repo_did = pds
         .did
         .as_deref()
@@ -123,9 +119,7 @@ pub async fn sync_once(
 
             for op in &page.ops {
                 let op_rev = op.rev.trim();
-                if !op_rev.is_empty()
-                    && max_op_rev.as_deref().is_none_or(|cur| op_rev > cur)
-                {
+                if !op_rev.is_empty() && max_op_rev.as_deref().is_none_or(|cur| op_rev > cur) {
                     max_op_rev = Some(op_rev.to_string());
                 }
                 if let (Some(cid), Some(value)) = (&op.cid, &op.value) {
@@ -302,7 +296,9 @@ pub async fn sync_once(
                                     mutated_count += 1;
                                 }
 
-                                if outcome.mutated && opts.index_blobs && !outcome.blob_refs.is_empty()
+                                if outcome.mutated
+                                    && opts.index_blobs
+                                    && !outcome.blob_refs.is_empty()
                                 {
                                     for blob in outcome.blob_refs {
                                         page_pending_blobs.push(PendingBlob {
@@ -540,7 +536,11 @@ async fn fetch_one_blob(
             let reported_size = blob
                 .size
                 .filter(|&s| s > 0 && (s as u64) > (max_blob_bytes as u64))
-                .or_else(|| i64::try_from(max_blob_bytes).ok().and_then(|v| v.checked_add(1)));
+                .or_else(|| {
+                    i64::try_from(max_blob_bytes)
+                        .ok()
+                        .and_then(|v| v.checked_add(1))
+                });
             let _ = store
                 .upsert_blob(
                     &blob.space_uri,
@@ -700,7 +700,12 @@ mod tests {
 
     async fn mock_get_public_blob(State(st): State<MockPublicPdsState>) -> Response {
         st.get_blob_calls.fetch_add(1, Ordering::SeqCst);
-        (StatusCode::OK, [("content-type", "text/plain")], "indexed public blob").into_response()
+        (
+            StatusCode::OK,
+            [("content-type", "text/plain")],
+            "indexed public blob",
+        )
+            .into_response()
     }
 
     #[tokio::test]
@@ -711,6 +716,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let did = "did:plc:testissue5publicsync";
 
@@ -720,7 +726,12 @@ mod tests {
             .connect(&url)
             .await
             .unwrap();
-        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records", "sync_cursors"] {
+        for tbl in [
+            "atproto_chunks",
+            "atproto_blobs",
+            "atproto_records",
+            "sync_cursors",
+        ] {
             let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
             sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
         }
@@ -775,14 +786,8 @@ mod tests {
                 "/xrpc/com.atproto.repo.describeRepo",
                 get(mock_describe_repo),
             )
-            .route(
-                "/xrpc/com.atproto.repo.listRecords",
-                get(mock_list_records),
-            )
-            .route(
-                "/xrpc/com.atproto.sync.getBlob",
-                get(mock_get_public_blob),
-            )
+            .route("/xrpc/com.atproto.repo.listRecords", get(mock_list_records))
+            .route("/xrpc/com.atproto.sync.getBlob", get(mock_get_public_blob))
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -838,9 +843,15 @@ mod tests {
             *state.latest_rev.lock().unwrap() = Some("rev-2".to_string());
         }
         let r3 = sync_once(&pds, &store, &opts).await.unwrap();
-        assert_eq!(r3.records_upserted, 1, "unchanged post-1 must short-circuit");
+        assert_eq!(
+            r3.records_upserted, 1,
+            "unchanged post-1 must short-circuit"
+        );
         assert_eq!(r3.records_deleted, 1, "deleted note-1 must be tombstoned");
-        assert_eq!(r3.blobs_skipped, 0, "unchanged post-1 must not re-fetch blobs");
+        assert_eq!(
+            r3.blobs_skipped, 0,
+            "unchanged post-1 must not re-fetch blobs"
+        );
         assert_eq!(state.get_blob_calls.load(Ordering::SeqCst), 1);
         let c3 = store.get_cursor("public", did).await.unwrap().unwrap();
         assert_eq!(c3.last_rev.as_deref(), Some("rev-2"));
@@ -885,7 +896,10 @@ mod tests {
             *state.latest_rev.lock().unwrap() = Some("rev-3".to_string());
         }
         let r5 = sync_once(&pds, &store, &opts).await.unwrap();
-        assert_eq!(r5.records_upserted, 1, "un-tombstoned record with same CID must upsert");
+        assert_eq!(
+            r5.records_upserted, 1,
+            "un-tombstoned record with same CID must upsert"
+        );
         assert_eq!(r5.records_deleted, 0);
         let c5 = store.get_cursor("public", did).await.unwrap().unwrap();
         assert_eq!(c5.last_rev.as_deref(), Some("rev-3"));
@@ -916,8 +930,15 @@ mod tests {
         assert_eq!(r6.records_upserted, 1);
         assert_eq!(r6.records_deleted, 0);
         let c6 = store.get_cursor("public", did).await.unwrap().unwrap();
-        assert_eq!(c6.last_rev.as_deref(), Some("rev-3"), "last_rev must not advance on partial scan");
-        assert_eq!(c6.records_synced, 6, "partial scan mutations must still be recorded");
+        assert_eq!(
+            c6.last_rev.as_deref(),
+            Some("rev-3"),
+            "last_rev must not advance on partial scan"
+        );
+        assert_eq!(
+            c6.records_synced, 6,
+            "partial scan mutations must still be recorded"
+        );
         assert!(
             store
                 .get_record("public", did, "org.example.note", "note-1")
@@ -928,7 +949,12 @@ mod tests {
         );
 
         server.abort();
-        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records", "sync_cursors"] {
+        for tbl in [
+            "atproto_chunks",
+            "atproto_blobs",
+            "atproto_records",
+            "sync_cursors",
+        ] {
             let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
             sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
         }
@@ -938,13 +964,23 @@ mod tests {
     struct MockSpacePdsState {
         did: String,
         space: String,
-        transient_fail_remaining: Arc<AtomicUsize>,
-        page2_fail_remaining: Arc<AtomicUsize>,
+        transient_fail_remaining: Arc<std::sync::Mutex<usize>>,
+        page2_fail_remaining: Arc<std::sync::Mutex<usize>>,
         page1_calls: Arc<AtomicUsize>,
         oversized_calls: Arc<AtomicUsize>,
         meta_oversized_calls: Arc<AtomicUsize>,
         in_flight: Arc<AtomicUsize>,
         max_in_flight: Arc<AtomicUsize>,
+    }
+
+    fn take_failure_budget(counter: &std::sync::Mutex<usize>) -> bool {
+        let mut guard = counter.lock().unwrap();
+        if *guard > 0 {
+            *guard -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     async fn mock_space_create_session(State(st): State<MockSpacePdsState>) -> Json<Value> {
@@ -970,12 +1006,7 @@ mod tests {
             return Json(json!({ "ops": [] })).into_response();
         }
         if params.get("cursor").map(String::as_str) == Some("page-2") {
-            let fail = st.page2_fail_remaining.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |v| if v > 0 { Some(v - 1) } else { None },
-            );
-            if fail.is_ok() {
+            if take_failure_budget(&st.page2_fail_remaining) {
                 return (StatusCode::BAD_GATEWAY, "transient page 2 failure").into_response();
             }
             // Page 2: omits `commit`, emits descending op revs (`rev-op-9` before `rev-op-2`)
@@ -1081,12 +1112,7 @@ mod tests {
     ) -> Response {
         let cid = params.get("cid").cloned().unwrap_or_default();
         if cid == "bafkreitransient" {
-            let prev = st.transient_fail_remaining.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |v| if v > 0 { Some(v - 1) } else { None },
-            );
-            if prev.is_ok() {
+            if take_failure_budget(&st.transient_fail_remaining) {
                 return (StatusCode::SERVICE_UNAVAILABLE, "temporary 503").into_response();
             }
             return (
@@ -1125,6 +1151,7 @@ mod tests {
         if url.trim().is_empty() {
             return;
         }
+        let _pg_guard = crate::PG_TEST_LOCK.lock().await;
         let store = Store::connect(&url).await.unwrap();
         let did = "did:plc:testissue6spacereliability";
         let space = format!("at:space/{did}/org.example.vault/personal");
@@ -1134,7 +1161,12 @@ mod tests {
             .connect(&url)
             .await
             .unwrap();
-        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records", "sync_cursors"] {
+        for tbl in [
+            "atproto_chunks",
+            "atproto_blobs",
+            "atproto_records",
+            "sync_cursors",
+        ] {
             let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
             sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
         }
@@ -1144,8 +1176,8 @@ mod tests {
             space: space.clone(),
             // Fails twice: once on Tick 1 (page 1), once on Tick 2 (page 2 sibling) so backfill
             // on Tick 3 must recover the shared blob for BOTH records!
-            transient_fail_remaining: Arc::new(AtomicUsize::new(2)),
-            page2_fail_remaining: Arc::new(AtomicUsize::new(1)),
+            transient_fail_remaining: Arc::new(std::sync::Mutex::new(2)),
+            page2_fail_remaining: Arc::new(std::sync::Mutex::new(1)),
             page1_calls: Arc::new(AtomicUsize::new(0)),
             oversized_calls: Arc::new(AtomicUsize::new(0)),
             meta_oversized_calls: Arc::new(AtomicUsize::new(0)),
@@ -1166,10 +1198,7 @@ mod tests {
                 "/xrpc/com.atproto.space.listRepoOps",
                 get(mock_space_list_ops),
             )
-            .route(
-                "/xrpc/com.atproto.space.getBlob",
-                get(mock_space_get_blob),
-            )
+            .route("/xrpc/com.atproto.space.getBlob", get(mock_space_get_blob))
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1192,7 +1221,10 @@ mod tests {
         assert!(err.to_string().contains("502"));
         assert_eq!(state.page1_calls.load(Ordering::SeqCst), 1);
         let cur_mid = store.get_cursor(&space, did).await.unwrap().unwrap();
-        assert_eq!(cur_mid.last_rev, None, "must not advance last_rev on interrupted backfill");
+        assert_eq!(
+            cur_mid.last_rev, None,
+            "must not advance last_rev on interrupted backfill"
+        );
         assert_eq!(cur_mid.last_cursor.as_deref(), Some("page-2"));
         assert_eq!(cur_mid.records_synced, 1);
 
@@ -1201,7 +1233,11 @@ mod tests {
         // - Negative `size: -1` blobs on `sess-conc-*` are NOT skipped and fetch concurrently (<= 4).
         // - Both metadata-oversized and streamed-oversized write `text_content IS NULL` marker rows.
         let r2 = sync_once(&pds, &store, &opts).await.unwrap();
-        assert_eq!(state.page1_calls.load(Ordering::SeqCst), 1, "must resume from page-2 without re-fetching page 1");
+        assert_eq!(
+            state.page1_calls.load(Ordering::SeqCst),
+            1,
+            "must resume from page-2 without re-fetching page 1"
+        );
         assert_eq!(r2.records_upserted, 8);
         assert_eq!(r2.blobs_indexed, 5);
         assert_eq!(r2.blobs_skipped, 3); // meta oversized + streamed oversized + transient sibling
@@ -1233,9 +1269,18 @@ mod tests {
             .fetch_optional(&pool)
             .await
             .unwrap();
-            assert_eq!(text_opt, Some(None), "oversized blob {cid} must have NULL text_content marker");
+            assert_eq!(
+                text_opt,
+                Some(None),
+                "oversized blob {cid} must have NULL text_content marker"
+            );
         }
-        assert!(!store.blob_exists(&space, did, "bafkreitransient").await.unwrap());
+        assert!(
+            !store
+                .blob_exists(&space, did, "bafkreitransient")
+                .await
+                .unwrap()
+        );
 
         // Tick 3: listRepoOps(since="rev-op-9") returns 0 ops, so backfill pass retries
         // `bafkreitransient` (now 200 OK) without re-streaming oversized blobs, and populates
@@ -1246,7 +1291,12 @@ mod tests {
         assert_eq!(r3.blobs_skipped, 0);
         assert_eq!(state.oversized_calls.load(Ordering::SeqCst), 1);
         assert_eq!(state.meta_oversized_calls.load(Ordering::SeqCst), 0);
-        assert!(store.blob_exists(&space, did, "bafkreitransient").await.unwrap());
+        assert!(
+            store
+                .blob_exists(&space, did, "bafkreitransient")
+                .await
+                .unwrap()
+        );
 
         let hits = store
             .query_records(
@@ -1272,7 +1322,12 @@ mod tests {
         );
 
         server.abort();
-        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records", "sync_cursors"] {
+        for tbl in [
+            "atproto_chunks",
+            "atproto_blobs",
+            "atproto_records",
+            "sync_cursors",
+        ] {
             let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
             sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
         }
