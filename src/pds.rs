@@ -566,6 +566,42 @@ impl PdsClient {
             .ok_or_else(|| anyhow!("Missing blob object in uploadBlob response: {text}"))
     }
 
+    /// Uploads a blob scoped to a `personalspace` via `com.atproto.space.uploadBlob`,
+    /// falling back to `com.atproto.repo.uploadBlob` if the PDS does not expose the
+    /// space-scoped upload endpoint.
+    pub async fn upload_space_blob(
+        &self,
+        space: &str,
+        bytes: Vec<u8>,
+        mime_type: &str,
+    ) -> Result<Value> {
+        let url = self.endpoint("com.atproto.space.uploadBlob", &[("space", space)])?;
+        let (status, text) = self
+            .send_authed_text(|http, auth| {
+                Ok(http
+                    .post(url.clone())
+                    .header("authorization", auth)
+                    .header("content-type", mime_type)
+                    .body(bytes.clone()))
+            })
+            .await?;
+        if is_xrpc_not_supported(status, &text) {
+            warn!(
+                %status,
+                "PDS does not expose com.atproto.space.uploadBlob; falling back to com.atproto.repo.uploadBlob"
+            );
+            return self.upload_blob(bytes, mime_type).await;
+        }
+        if !status.is_success() {
+            bail!("space.uploadBlob failed ({status}): {text}");
+        }
+        let parsed: Value = serde_json::from_str(&text)?;
+        parsed
+            .get("blob")
+            .cloned()
+            .ok_or_else(|| anyhow!("Missing blob object in space.uploadBlob response: {text}"))
+    }
+
     pub async fn get_space_blob(
         &self,
         space: &str,

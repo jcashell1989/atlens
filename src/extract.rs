@@ -167,7 +167,7 @@ fn collect_strings(
             }
             let remaining = MAX_RECORD_SEARCH_CHARS.saturating_sub(*total_chars);
             let taken: String = trimmed.chars().take(remaining).collect();
-            *total_chars += taken.len() + 1;
+            *total_chars += taken.chars().count() + 1;
             out.push(taken);
         }
         Value::Array(items) => {
@@ -302,14 +302,18 @@ pub fn extract_blob_text(bytes: &[u8], mime_type: Option<&str>) -> Option<String
     let raw = decompress_with_limit(bytes, &mime, MAX_DECOMPRESSED_BYTES)?;
 
     let raw_text = String::from_utf8(raw).ok()?;
-    let text = strip_nul(&raw_text).into_owned();
+    let text = if raw_text.contains('\0') {
+        raw_text.replace('\0', "")
+    } else {
+        raw_text
+    };
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // 2. If single JSON document (e.g., ATIF session snapshot), extract readable text cleanly
-    if trimmed.starts_with('{')
+    // 2. If single JSON document or message array (e.g., ATIF session snapshot), extract readable text cleanly
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
     {
         let extracted = extract_transcript_or_json_text(&val);
@@ -336,7 +340,7 @@ pub fn extract_blob_text(bytes: &[u8], mime_type: Option<&str>) -> Option<String
                 let clean = strip_nul(&s);
                 if !clean.trim().is_empty() {
                     let line_str = clean.into_owned();
-                    chars += line_str.len() + 1;
+                    chars += line_str.chars().count() + 1;
                     lines_out.push(line_str);
                     if chars >= MAX_BLOB_TEXT_CHARS {
                         break;
@@ -353,68 +357,229 @@ pub fn extract_blob_text(bytes: &[u8], mime_type: Option<&str>) -> Option<String
     Some(truncate_chars(text, MAX_BLOB_TEXT_CHARS))
 }
 
-fn extract_transcript_or_json_text(val: &Value) -> String {
-    // Handle ATIF (`steps: [{ source/role, message/content/text }]`), including
-    // snapshots where each step's `message` holds JSON-encoded records.
-    if let Some(steps) = val.get("steps").and_then(Value::as_array) {
-        let mut out = Vec::new();
-        for step in steps {
-            let raw_role = step
-                .get("source")
-                .or_else(|| step.get("role"))
-                .and_then(Value::as_str)
-                .unwrap_or("step");
-            let role = strip_nul(raw_role);
-            let raw_msg = step
-                .get("message")
-                .or_else(|| step.get("content"))
-                .or_else(|| step.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let clean_msg = strip_nul(raw_msg);
-            let msg = clean_msg.trim();
-            if msg.is_empty() {
-                continue;
+/// Recursively extracts readable text from a message payload value: plain strings,
+/// JSON-encoded strings, content-block arrays (`[{"type":"text","text":"..."},
+/// {"type":"tool_use","name":"bash","input":{...}}, ...]`), or nested message objects.
+pub fn extract_message_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => {
+            let clean = strip_nul(s);
+            let trimmed = clean.trim();
+            if trimmed.is_empty() {
+                return String::new();
             }
-            // If step message is itself a JSON object, unwrap readable text cleanly
-            if msg.starts_with('{')
-                && let Ok(inner) = serde_json::from_str::<Value>(msg)
+            if trimmed.starts_with('{')
+                && let Ok(inner) = serde_json::from_str::<Value>(trimmed)
             {
-                let raw_inner_role = inner
-                    .get("role")
-                    .or_else(|| inner.get("source"))
-                    .or_else(|| inner.get("type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(role.as_ref());
-                let inner_role = strip_nul(raw_inner_role);
-                let inner_text = extract_search_text(&inner);
-                if !inner_text.trim().is_empty() {
-                    out.push(format!("[{inner_role}] {}", inner_text.trim()));
+                let nested = extract_message_text(&inner);
+                if !nested.trim().is_empty() {
+                    return nested;
                 }
-            } else {
-                out.push(format!("[{role}] {msg}"));
+            }
+            trimmed.to_string()
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                let piece = extract_content_block_text(item);
+                let piece = piece.trim();
+                if !piece.is_empty() {
+                    parts.push(piece.to_string());
+                }
+            }
+            parts.join("\n")
+        }
+        Value::Object(map) => {
+            for field in ["content", "message", "text", "parts"] {
+                if let Some(v) = map.get(field) {
+                    let extracted = extract_message_text(v);
+                    if !extracted.trim().is_empty() {
+                        return extracted;
+                    }
+                }
+            }
+            extract_search_text(value)
+        }
+        _ => String::new(),
+    }
+}
+
+fn extract_content_block_text(block: &Value) -> String {
+    match block {
+        Value::String(_) | Value::Array(_) => extract_message_text(block),
+        Value::Object(map) => {
+            let block_type = map.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(block_type, "tool_use" | "tool_call" | "function_call") {
+                let mut parts = Vec::new();
+                if let Some(name) = map.get("name").and_then(Value::as_str) {
+                    let clean_name = strip_nul(name);
+                    if !clean_name.trim().is_empty() {
+                        parts.push(format!("[tool:{}]", clean_name.trim()));
+                    }
+                }
+                for field in ["input", "arguments", "args"] {
+                    if let Some(arg_val) = map.get(field) {
+                        let arg_text = match arg_val {
+                            Value::String(_) | Value::Array(_) => extract_message_text(arg_val),
+                            Value::Object(_) => extract_search_text(arg_val),
+                            _ => String::new(),
+                        };
+                        if !arg_text.trim().is_empty() {
+                            parts.push(arg_text.trim().to_string());
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    return parts.join(" ");
+                }
+            }
+
+            let mut parts = Vec::new();
+            for field in ["text", "content", "thinking", "message", "output", "result"] {
+                if let Some(v) = map.get(field) {
+                    let piece = extract_message_text(v);
+                    if !piece.trim().is_empty() {
+                        parts.push(piece.trim().to_string());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join("\n");
+            }
+            extract_search_text(block)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Extracts `(role, text)` from a message object or nested envelope such as
+/// Claude Code (`{"type":"user","message":{"role":"user","content":[...]}}`),
+/// Codex (`{"type":"response_item","payload":{"role":"assistant","content":[...]}}`),
+/// or standard OpenAI/Anthropic/ATIF message objects.
+pub fn extract_role_and_text(val: &Value) -> Option<(String, String)> {
+    let obj = val.as_object()?;
+    let nested = obj
+        .get("message")
+        .filter(|v| v.is_object())
+        .or_else(|| obj.get("payload").filter(|v| v.is_object()));
+
+    let raw_role = nested
+        .and_then(|n| n.get("role").or_else(|| n.get("source")).and_then(Value::as_str))
+        .or_else(|| obj.get("role").or_else(|| obj.get("source")).and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("type").and_then(Value::as_str).filter(|t| {
+                matches!(*t, "user" | "human" | "assistant" | "agent" | "system" | "tool")
+            })
+        })?;
+    let role = strip_nul(raw_role).trim().to_string();
+    if role.is_empty() {
+        return None;
+    }
+
+    for container in nested.into_iter().chain(std::iter::once(val)) {
+        for field in ["content", "message", "text", "parts"] {
+            if let Some(candidate) = container.get(field)
+                && !candidate.is_null()
+            {
+                let text = extract_message_text(candidate);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some((role, trimmed.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_transcript_or_json_text(val: &Value) -> String {
+    // Handle top-level JSON array of messages
+    if let Some(items) = val.as_array() {
+        let mut out = Vec::new();
+        for item in items {
+            let line = extract_transcript_or_json_text(item);
+            if !line.trim().is_empty() {
+                out.push(line);
             }
         }
         if !out.is_empty() {
             return out.join("\n\n");
         }
     }
-    if let Some(raw_role) = val
-        .get("role")
-        .or_else(|| val.get("source"))
-        .and_then(Value::as_str)
-        && let Some(raw_content) = val
-            .get("content")
-            .or_else(|| val.get("message"))
-            .or_else(|| val.get("text"))
-            .and_then(Value::as_str)
-    {
-        let role = strip_nul(raw_role);
-        let content = strip_nul(raw_content);
-        if !content.trim().is_empty() {
-            return format!("[{role}] {}", content.trim());
+
+    // Handle ATIF (`steps: [{ source/role, message/content/text }]`), including
+    // steps whose `message`/`content` is a JSON-encoded string, content-block array,
+    // or nested object.
+    if let Some(steps) = val.get("steps").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for step in steps {
+            let raw_role = step
+                .get("source")
+                .or_else(|| step.get("role"))
+                .or_else(|| {
+                    step.get("message")
+                        .and_then(|m| m.get("role").or_else(|| m.get("source")))
+                })
+                .and_then(Value::as_str)
+                .unwrap_or("step");
+            let role = strip_nul(raw_role);
+
+            for field in ["message", "content", "text", "parts"] {
+                let Some(msg_val) = step.get(field) else {
+                    continue;
+                };
+                if msg_val.is_null() {
+                    continue;
+                }
+
+                // If step message is a JSON-encoded string object, preserve inner role if present
+                if let Some(raw_str) = msg_val.as_str() {
+                    let clean = strip_nul(raw_str);
+                    let trimmed = clean.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed.starts_with('{')
+                        && let Ok(inner) = serde_json::from_str::<Value>(trimmed)
+                    {
+                        if let Some((inner_role, inner_text)) = extract_role_and_text(&inner) {
+                            out.push(format!("[{inner_role}] {inner_text}"));
+                            break;
+                        }
+                        let raw_inner_role = inner
+                            .get("role")
+                            .or_else(|| inner.get("source"))
+                            .or_else(|| inner.get("type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(role.as_ref());
+                        let inner_role = strip_nul(raw_inner_role);
+                        let inner_text = extract_search_text(&inner);
+                        if !inner_text.trim().is_empty() {
+                            out.push(format!("[{inner_role}] {}", inner_text.trim()));
+                            break;
+                        }
+                        continue;
+                    }
+                    out.push(format!("[{role}] {trimmed}"));
+                    break;
+                }
+
+                let extracted = extract_message_text(msg_val);
+                if !extracted.trim().is_empty() {
+                    out.push(format!("[{role}] {}", extracted.trim()));
+                    break;
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out.join("\n\n");
         }
     }
+
+    if let Some((role, content)) = extract_role_and_text(val) {
+        return format!("[{role}] {content}");
+    }
+
     extract_search_text(val)
 }
 
@@ -631,5 +796,112 @@ mod tests {
         let plain = extract_blob_text(b"line1\0line2\n", Some("text/plain")).unwrap();
         assert_eq!(plain, "line1line2\n");
         assert!(extract_blob_text(b"\0\0\0", Some("text/plain")).is_none());
+    }
+
+    #[test]
+    fn extracts_structured_content_blocks_and_nested_jsonl_envelopes() {
+        // 1. ATIF with content-block arrays and tool_use blocks
+        let atif = json!({
+            "schema_version": "ATIF-v1.0",
+            "steps": [
+                {
+                    "source": "user",
+                    "content": [
+                        { "type": "text", "text": "Inspect the failing migration" }
+                    ]
+                },
+                {
+                    "source": "agent",
+                    "message": [
+                        { "type": "text", "text": "Checking migrations directory." },
+                        { "type": "tool_use", "name": "bash", "input": { "command": "ls migrations" } }
+                    ]
+                }
+            ]
+        });
+        let atif_text = extract_blob_text(atif.to_string().as_bytes(), Some("application/json")).unwrap();
+        assert!(atif_text.contains("[user] Inspect the failing migration"));
+        assert!(atif_text.contains("[agent] Checking migrations directory."));
+        assert!(atif_text.contains("[tool:bash] ls migrations"));
+
+        // 2. Claude Code / Codex nested JSONL envelopes with content-block arrays
+        let jsonl = [
+            json!({
+                "type": "user",
+                "timestamp": "2026-12-01T10:00:00Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Fix the HNSW index query" }
+                    ]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-12-01T10:02:30Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "Enabling iterative scan." },
+                        { "type": "tool_use", "name": "edit_file", "input": { "path": "src/store.rs" } }
+                    ]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let jsonl_text = extract_blob_text(jsonl.as_bytes(), Some("application/x-ndjson")).unwrap();
+        assert!(jsonl_text.contains("[user] Fix the HNSW index query"));
+        assert!(jsonl_text.contains("[assistant] Enabling iterative scan."));
+        assert!(jsonl_text.contains("[tool:edit_file] src/store.rs"));
+
+        // 3. Null/empty primary fields fall back to subsequent fields and extract tool_result blocks
+        let null_fallback = json!({
+            "steps": [
+                {
+                    "source": "agent",
+                    "message": null,
+                    "content": [
+                        { "type": "tool_result", "content": "plain tool output" },
+                        { "type": "tool_result", "content": [{ "type": "text", "text": "nested tool output" }] }
+                    ]
+                },
+                {
+                    "source": "user",
+                    "message": "",
+                    "text": "Recovered from text field"
+                }
+            ]
+        });
+        let fallback_text =
+            extract_blob_text(null_fallback.to_string().as_bytes(), Some("application/json"))
+                .unwrap();
+        assert!(fallback_text.contains("[agent] plain tool output"));
+        assert!(fallback_text.contains("nested tool output"));
+        assert!(fallback_text.contains("[user] Recovered from text field"));
+
+        let null_content_msg = json!({
+            "role": "assistant",
+            "content": null,
+            "text": "Fallback when content is null"
+        });
+        let (role, text) = extract_role_and_text(&null_content_msg).unwrap();
+        assert_eq!(role, "assistant");
+        assert_eq!(text, "Fallback when content is null");
+    }
+
+    #[test]
+    fn counts_unicode_characters_rather_than_utf8_bytes() {
+        // Each '日' is 3 UTF-8 bytes; 70,000 chars = 210,000 bytes (> MAX_RECORD_SEARCH_CHARS=180,000 bytes)
+        // but well within 180,000 characters, so nothing should be truncated.
+        let cjk = "日".repeat(70_000);
+        let rec = json!({
+            "title": cjk,
+            "body": "tail-marker-preserved"
+        });
+        let text = extract_search_text(&rec);
+        assert!(text.contains("tail-marker-preserved"));
+        assert_eq!(text.chars().filter(|&c| c == '日').count(), 70_000);
     }
 }
