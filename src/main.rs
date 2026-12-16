@@ -177,6 +177,9 @@ enum Commands {
     Query {
         #[arg(long)]
         space: Option<String>,
+        /// Optional repository DID filter (e.g. did:plc:...)
+        #[arg(long)]
+        did: Option<String>,
         #[arg(long)]
         collection: Option<String>,
         /// JSONB containment filter, e.g. '{"harness":"codex"}'
@@ -199,6 +202,25 @@ enum Commands {
         until: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: i64,
+        /// Pagination offset
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+    },
+    /// Fetch a single record and any extracted text from its referenced blobs
+    #[command(visible_alias = "get-record")]
+    Record {
+        /// Collection NSID (e.g. org.example.agent.session)
+        #[arg(long)]
+        collection: String,
+        /// Record key (`rkey`)
+        #[arg(long)]
+        rkey: String,
+        /// Optional space URI ('public' or 'at:space/...') when unambiguous
+        #[arg(long)]
+        space: Option<String>,
+        /// Optional repository DID (e.g. did:plc:...) when unambiguous
+        #[arg(long)]
+        did: Option<String>,
     },
     /// Generate pgvector embeddings for unembedded chunks via an OpenAI-compatible /v1/embeddings endpoint
     Embed {
@@ -221,12 +243,19 @@ enum Commands {
         group_by: String,
         #[arg(long)]
         space: Option<String>,
+        /// Optional repository DID filter (e.g. did:plc:...)
+        #[arg(long)]
+        did: Option<String>,
         #[arg(long)]
         collection: Option<String>,
         #[arg(long)]
         contains: Option<String>,
         #[arg(short = 'q', long)]
         q: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
         #[arg(long)]
         sum_field: Option<String>,
         #[arg(long, default_value_t = 50)]
@@ -475,6 +504,7 @@ async fn main() -> Result<()> {
         }
         Commands::Query {
             space,
+            did,
             collection,
             contains,
             q,
@@ -484,6 +514,7 @@ async fn main() -> Result<()> {
             since,
             until,
             limit,
+            offset,
         } => {
             let db_url = database_url(cli.database_url)?;
             let store = Store::connect(&db_url).await?;
@@ -502,14 +533,14 @@ async fn main() -> Result<()> {
                     }
                 }),
             };
-            let since_dt = parse_opt_dt(since)?;
-            let until_dt = parse_opt_dt(until)?;
+            let since_dt = parse_opt_dt(non_empty(since))?;
+            let until_dt = parse_opt_dt(non_empty(until))?;
             let hits = store
                 .query_records(
                     &QueryParams {
-                        space_uri: space,
-                        repo_did: None,
-                        collection,
+                        space_uri: non_empty(space),
+                        repo_did: non_empty(did),
+                        collection: non_empty(collection),
                         contains: contains_val,
                         q,
                         mode: search_mode,
@@ -518,12 +549,31 @@ async fn main() -> Result<()> {
                         since: since_dt,
                         until: until_dt,
                         limit: Some(limit),
-                        offset: Some(0),
+                        offset: Some(offset),
                     },
                     embedder.as_ref(),
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&hits)?);
+        }
+        Commands::Record {
+            collection,
+            rkey,
+            space,
+            did,
+        } => {
+            let db_url = database_url(cli.database_url)?;
+            let store = Store::connect(&db_url).await?;
+            let detail = store
+                .get_record_optional(
+                    non_empty(space).as_deref(),
+                    non_empty(did).as_deref(),
+                    &collection,
+                    &rkey,
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Record not found"))?;
+            println!("{}", serde_json::to_string_pretty(&detail)?);
         }
         Commands::Embed {
             batch_size,
@@ -544,9 +594,12 @@ async fn main() -> Result<()> {
         Commands::Aggregate {
             group_by,
             space,
+            did,
             collection,
             contains,
             q,
+            since,
+            until,
             sum_field,
             limit,
         } => {
@@ -556,15 +609,18 @@ async fn main() -> Result<()> {
                 Some(raw) => Some(serde_json::from_str(&raw).context("Invalid --contains JSON")?),
                 None => None,
             };
+            let since_dt = parse_opt_dt(non_empty(since))?;
+            let until_dt = parse_opt_dt(non_empty(until))?;
             let buckets = store
                 .aggregate_records(&AggregateParams {
                     group_by,
-                    space_uri: space,
-                    collection,
+                    space_uri: non_empty(space),
+                    repo_did: non_empty(did),
+                    collection: non_empty(collection),
                     contains: contains_val,
                     q,
-                    since: None,
-                    until: None,
+                    since: since_dt,
+                    until: until_dt,
                     sum_field,
                     limit: Some(limit),
                 })
@@ -752,6 +808,90 @@ mod tests {
         match cli_explicit.command {
             Commands::Query { mode, .. } => assert_eq!(mode.as_deref(), Some("fts")),
             _ => panic!("expected Query command"),
+        }
+    }
+
+    #[test]
+    fn parses_record_query_offset_did_and_aggregate_date_did_flags() {
+        for sub in ["record", "get-record"] {
+            let cli = Cli::try_parse_from([
+                "atlens",
+                sub,
+                "--collection",
+                "org.example.agent.session",
+                "--rkey",
+                "sess-123",
+                "--space",
+                "public",
+                "--did",
+                "did:plc:abc",
+            ])
+            .unwrap();
+            match cli.command {
+                Commands::Record {
+                    collection,
+                    rkey,
+                    space,
+                    did,
+                } => {
+                    assert_eq!(collection, "org.example.agent.session");
+                    assert_eq!(rkey, "sess-123");
+                    assert_eq!(space.as_deref(), Some("public"));
+                    assert_eq!(did.as_deref(), Some("did:plc:abc"));
+                }
+                _ => panic!("expected Record command for {sub}"),
+            }
+        }
+
+        let q_cli = Cli::try_parse_from([
+            "atlens",
+            "query",
+            "--did",
+            "did:plc:abc",
+            "--offset",
+            "25",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        match q_cli.command {
+            Commands::Query {
+                did, offset, limit, ..
+            } => {
+                assert_eq!(did.as_deref(), Some("did:plc:abc"));
+                assert_eq!(offset, 25);
+                assert_eq!(limit, 10);
+            }
+            _ => panic!("expected Query command"),
+        }
+
+        let agg_cli = Cli::try_parse_from([
+            "atlens",
+            "aggregate",
+            "--group-by",
+            "project",
+            "--did",
+            "did:plc:abc",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2026-12-31T23:59:59Z",
+        ])
+        .unwrap();
+        match agg_cli.command {
+            Commands::Aggregate {
+                group_by,
+                did,
+                since,
+                until,
+                ..
+            } => {
+                assert_eq!(group_by, "project");
+                assert_eq!(did.as_deref(), Some("did:plc:abc"));
+                assert_eq!(since.as_deref(), Some("2026-01-01T00:00:00Z"));
+                assert_eq!(until.as_deref(), Some("2026-12-31T23:59:59Z"));
+            }
+            _ => panic!("expected Aggregate command"),
         }
     }
 }

@@ -18,7 +18,7 @@ ATProto PDS (Spaces + public repo + compressed blobs)
         ▼
      atlens  ──▶  PostgreSQL (JSONB · FTS · pg_trgm · pgvector)
         │
-        ├── CLI (`query`, `aggregate`, `collections`, `sql`)
+        ├── CLI (`query`, `record`, `aggregate`, `collections`, `sql`)
         ├── HTTP API + Streamable HTTP MCP (`serve`)
         └── Stdio MCP server (`mcp`)
 ```

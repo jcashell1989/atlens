@@ -118,11 +118,13 @@ pub struct RecordHit {
     pub matched_chunk_index: Option<i32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AggregateParams {
     /// Dot-separated JSON field path to group by (e.g. "harness", "project", "meta.env").
     pub group_by: String,
     pub space_uri: Option<String>,
+    #[serde(default)]
+    pub repo_did: Option<String>,
     pub collection: Option<String>,
     pub contains: Option<Value>,
     pub q: Option<String>,
@@ -1497,6 +1499,10 @@ impl Store {
             qb.push(" AND r.space_uri = ");
             qb.push_bind(space);
         }
+        if let Some(did) = params.repo_did.as_deref() {
+            qb.push(" AND r.repo_did = ");
+            qb.push_bind(did);
+        }
         if let Some(col) = params.collection.as_deref() {
             qb.push(" AND r.collection = ");
             qb.push_bind(col);
@@ -2108,6 +2114,7 @@ fn validate_no_nul_aggregate_params(params: &AggregateParams) -> Result<()> {
     let str_has_nul = [
         Some(params.group_by.as_str()),
         params.space_uri.as_deref(),
+        params.repo_did.as_deref(),
         params.collection.as_deref(),
         params.q.as_deref(),
         params.sum_field.as_deref(),
@@ -3141,6 +3148,7 @@ mod tests {
                 .aggregate_records(&AggregateParams {
                     group_by: "title".to_string(),
                     space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
                     collection: Some(collection.to_string()),
                     contains: None,
                     q: Some(agg_q.to_string()),
@@ -3582,5 +3590,130 @@ mod tests {
         let _ = sqlx::query("DROP INDEX IF EXISTS idx_atproto_chunks_hnsw_halfvec_2048")
             .execute(&store.pool)
             .await;
+    }
+
+    #[tokio::test]
+    async fn aggregate_records_filters_by_repo_did_and_date_range() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let space = "at:space/test/issue-15-agg";
+        let did_a = "did:plc:testissue15a";
+        let did_b = "did:plc:testissue15b";
+        let col = "org.example.agent.session";
+
+        for did in [did_a, did_b] {
+            for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+                let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+                sqlx::query(&sql)
+                    .bind(space)
+                    .bind(did)
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        store
+            .upsert_record(
+                space,
+                did_a,
+                col,
+                "s-old",
+                "cid-1",
+                None,
+                &json!({ "project": "alpha", "startedAt": "2026-01-10T00:00:00Z", "messageCount": 10 }),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_record(
+                space,
+                did_a,
+                col,
+                "s-new",
+                "cid-2",
+                None,
+                &json!({ "project": "alpha", "startedAt": "2026-06-15T00:00:00Z", "messageCount": 20 }),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_record(
+                space,
+                did_a,
+                col,
+                "s-future",
+                "cid-4",
+                None,
+                &json!({ "project": "alpha", "startedAt": "2026-09-01T00:00:00Z", "messageCount": 100 }),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_record(
+                space,
+                did_b,
+                col,
+                "s-other",
+                "cid-3",
+                None,
+                &json!({ "project": "alpha", "startedAt": "2026-06-16T00:00:00Z", "messageCount": 50 }),
+            )
+            .await
+            .unwrap();
+
+        let since = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let until = DateTime::parse_from_rfc3339("2026-06-30T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let buckets = store
+            .aggregate_records(&AggregateParams {
+                group_by: "project".to_string(),
+                space_uri: Some(space.to_string()),
+                repo_did: Some(did_a.to_string()),
+                collection: Some(col.to_string()),
+                since: Some(since),
+                until: Some(until),
+                sum_field: Some("messageCount".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].key, "alpha");
+        assert_eq!(buckets[0].count, 1);
+        assert_eq!(buckets[0].sum_value, Some(20.0));
+
+        // NUL byte in repo_did must be rejected
+        assert!(
+            store
+                .aggregate_records(&AggregateParams {
+                    group_by: "project".to_string(),
+                    repo_did: Some("did:plc:bad\0did".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+
+        for did in [did_a, did_b] {
+            for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+                let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+                sqlx::query(&sql)
+                    .bind(space)
+                    .bind(did)
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+            }
+        }
     }
 }

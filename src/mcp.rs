@@ -295,6 +295,7 @@ pub fn tool_definitions(enable_sql: bool) -> Vec<Value> {
                     "group_by": { "type": "string" },
                     "collection": { "type": "string" },
                     "space_uri": { "type": "string" },
+                    "repo_did": { "type": "string", "description": "Optional repository DID filter (e.g. did:plc:...)" },
                     "contains": { "type": "object" },
                     "q": { "type": "string" },
                     "since": { "type": "string" },
@@ -435,6 +436,14 @@ mod tests {
             .find(|t| t["name"] == "query_records")
             .unwrap();
         assert!(query_tool["inputSchema"]["properties"]["repo_did"].is_object());
+
+        let agg_tool = tools
+            .iter()
+            .find(|t| t["name"] == "aggregate_records")
+            .unwrap();
+        assert!(agg_tool["inputSchema"]["properties"]["repo_did"].is_object());
+        assert!(agg_tool["inputSchema"]["properties"]["since"].is_object());
+        assert!(agg_tool["inputSchema"]["properties"]["until"].is_object());
 
         let get_tool = tools.iter().find(|t| t["name"] == "get_record").unwrap();
         assert_eq!(get_tool["inputSchema"]["required"], json!(["collection", "rkey"]));
@@ -604,7 +613,7 @@ mod tests {
                 rkey_unique,
                 "cid-u1",
                 None,
-                &json!({"title": "Unique record"}),
+                &json!({"title": "Unique record", "createdAt": "2026-06-15T00:00:00Z"}),
             )
             .await
             .unwrap();
@@ -616,7 +625,7 @@ mod tests {
                 rkey_shared,
                 "cid-s1",
                 None,
-                &json!({"title": "Shared s1"}),
+                &json!({"title": "Shared s1", "createdAt": "2026-06-15T00:00:00Z"}),
             )
             .await
             .unwrap();
@@ -680,6 +689,60 @@ mod tests {
                 .unwrap()
                 .contains("Ambiguous")
         );
+
+        // 6. MCP `aggregate_records` validates arguments and supports repo_did/since/until
+        let bad_agg = handle_message(
+            &store,
+            false,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "aggregate_records",
+                    "arguments": { "group_by": "title", "since": "not-a-timestamp" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_agg["result"]["isError"], true);
+        assert!(
+            bad_agg["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid aggregate_records arguments")
+        );
+
+        let good_agg = handle_message(
+            &store,
+            false,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "aggregate_records",
+                    "arguments": {
+                        "group_by": "title",
+                        "space_uri": space1,
+                        "repo_did": did,
+                        "collection": col,
+                        "since": "2020-01-01T00:00:00Z",
+                        "until": "2099-01-01T00:00:00Z"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(good_agg["result"].get("isError").is_none());
+        let agg_body: Value =
+            serde_json::from_str(good_agg["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(agg_body["buckets"].as_array().unwrap().len(), 2);
 
         for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
             let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");

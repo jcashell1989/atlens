@@ -75,22 +75,31 @@ When running `atlens serve`, you can also enable periodic background embedding v
 ## Query, Aggregate & Read-Only SQL
 
 ```bash
-# JSONB containment + hybrid RRF search
+# JSONB containment + hybrid RRF search (supports --did and --offset for pagination)
 ./target/release/atlens query \
   --collection org.example.agent.session \
   --contains '{"harness":"codex"}' \
   -q "reverse proxy timeout" \
-  --mode hybrid
+  --mode hybrid \
+  --limit 20 \
+  --offset 0
 
 # Identifier / ticket search and exact substring matching (pg_trgm)
 ./target/release/atlens query --mode hybrid -q "PROJ-123"
 ./target/release/atlens query --substring "NetworkPolicy"
 
-# Faceted aggregations over any dot-separated JSON path
+# Retrieve a full record plus its extracted/decompressed blob text
+./target/release/atlens record \
+  --collection org.example.agent.session \
+  --rkey my-session-rkey
+# (alias: `atlens get-record`; add `--space` / `--did` to disambiguate)
+
+# Faceted aggregations over any dot-separated JSON path (supports --did, --since, --until)
 ./target/release/atlens aggregate \
   --collection org.example.agent.session \
   --group-by project \
-  --sum-field messageCount
+  --sum-field messageCount \
+  --since 2026-01-01T00:00:00Z
 
 # Cross-collection read-only SQL
 ./target/release/atlens sql "SELECT collection, count(*) FROM atproto_records WHERE deleted_at IS NULL GROUP BY 1"
