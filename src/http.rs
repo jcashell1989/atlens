@@ -6,7 +6,7 @@ use argon2::{
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -417,8 +417,8 @@ struct DescribeQuery {
 
 #[derive(Deserialize)]
 struct GetRecordQuery {
-    space: String,
-    did: String,
+    space: Option<String>,
+    did: Option<String>,
     collection: String,
     rkey: String,
 }
@@ -486,7 +486,11 @@ pub fn router(state: AppState, cors_origins: &[String]) -> Result<Router> {
         let cors = CorsLayer::new()
             .allow_origin(parsed)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                HeaderName::from_static("mcp-protocol-version"),
+            ]);
         app = app.layer(cors);
     }
 
@@ -580,7 +584,12 @@ async fn get_record(
 ) -> Result<Response, ApiError> {
     match state
         .store
-        .get_record(&q.space, &q.did, &q.collection, &q.rkey)
+        .get_record_optional(
+            q.space.as_deref(),
+            q.did.as_deref(),
+            &q.collection,
+            &q.rkey,
+        )
         .await?
     {
         Some(detail) => Ok(Json(detail).into_response()),
@@ -623,12 +632,62 @@ async fn run_sql(
 async fn mcp_post(
     State(state): State<AppState>,
     Extension(client): Extension<AuthenticatedClient>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
+    let mut version_headers = headers.get_all("mcp-protocol-version").iter();
+    let protocol_version = match (version_headers.next(), version_headers.next()) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError(anyhow::Error::new(InputError(
+                "Duplicate MCP-Protocol-Version header".to_string(),
+            ))));
+        }
+        (Some(raw), None) => {
+            let v = raw.to_str().map(str::trim).map_err(|_| {
+                ApiError(anyhow::Error::new(InputError(
+                    "Invalid MCP-Protocol-Version header".to_string(),
+                )))
+            })?;
+            if !mcp::SUPPORTED_PROTOCOL_VERSIONS.contains(&v) {
+                return Err(ApiError(anyhow::Error::new(InputError(format!(
+                    "Unsupported MCP-Protocol-Version '{v}' (supported: {})",
+                    mcp::SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                )))));
+            }
+            Some(v)
+        }
+        (None, _) => None,
+    };
+
     let allow_sql = state.enable_sql && client.scope == TokenScope::Sql;
 
     match payload {
         Value::Array(batch) => {
+            if protocol_version == Some("2025-06-18") {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32600,
+                            "message": "JSON-RPC batch requests are not supported under MCP protocol version 2025-06-18"
+                        }
+                    })),
+                )
+                    .into_response());
+            }
+            if batch.is_empty() {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": "Invalid Request: empty JSON-RPC batch" }
+                    })),
+                )
+                    .into_response());
+            }
             if batch.len() > MAX_MCP_BATCH_SIZE {
                 return Err(ApiError(anyhow::Error::new(InputError(format!(
                     "MCP batch size {} exceeds maximum of {MAX_MCP_BATCH_SIZE}",
@@ -814,5 +873,152 @@ mod tests {
         assert!(validate_token_name("bad;name").is_err());
         assert!(format_dotenv_token_entry("alice's:read:$argon2id$x").is_err());
         assert!(format_dotenv_token_entry("a\nb:read:$argon2id$x").is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_http_enforces_2025_06_18_header_and_batch_rules_and_optional_record_lookup() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let app = router(
+            AppState {
+                store: store.clone(),
+                enable_sql: false,
+                verifier: TokenVerifier::new(Vec::new()),
+                embedder: None,
+            },
+            &[],
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Unsupported MCP-Protocol-Version -> 400 Bad Request
+        let bad_ver = client
+            .post(format!("{base}/mcp"))
+            .header("MCP-Protocol-Version", "1999-01-01")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+
+        // 1b. Duplicate MCP-Protocol-Version headers -> 400 Bad Request
+        let dup_ver = client
+            .post(format!("{base}/mcp"))
+            .header("MCP-Protocol-Version", "2025-03-26")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_ver.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Batch array under 2025-06-18 -> 400 Bad Request (-32600)
+        let batch_new = client
+            .post(format!("{base}/mcp"))
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch_new.status(), StatusCode::BAD_REQUEST);
+        let batch_new_body: Value = batch_new.json().await.unwrap();
+        assert_eq!(batch_new_body["error"]["code"], -32600);
+
+        // 3. Batch array under 2025-03-26 -> 200 OK
+        let batch_old = client
+            .post(format!("{base}/mcp"))
+            .header("MCP-Protocol-Version", "2025-03-26")
+            .json(&json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch_old.status(), StatusCode::OK);
+        let batch_old_body: Value = batch_old.json().await.unwrap();
+        assert!(batch_old_body.is_array());
+
+        // 4. Single request under 2025-06-18 -> 200 OK
+        let single_new = client
+            .post(format!("{base}/mcp"))
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(single_new.status(), StatusCode::OK);
+
+        // 5. GET /record without space/did works when unambiguous and returns 404 on miss
+        let miss = client
+            .get(format!("{base}/record?collection=org.example.missing&rkey=nope"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+        let did = "did:plc:testissue13http";
+        let space = "at:space/test/issue-13-http";
+        let col = "org.example.http.note";
+        let rkey = "rkey-http-unique-13";
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
+            sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
+        }
+        store
+            .upsert_record(space, did, col, rkey, "cid-h1", None, &json!({"title": "HTTP record"}))
+            .await
+            .unwrap();
+
+        let hit = client
+            .get(format!("{base}/record?collection={col}&rkey={rkey}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hit.status(), StatusCode::OK);
+        let hit_body: Value = hit.json().await.unwrap();
+        assert_eq!(hit_body["space_uri"], space);
+        assert_eq!(hit_body["repo_did"], did);
+
+        // Ambiguous GET /record across two spaces without `?space=` returns 400 Bad Request
+        let space2 = "at:space/test/issue-13-http-2";
+        store
+            .upsert_record(
+                space2,
+                did,
+                col,
+                rkey,
+                "cid-h2",
+                None,
+                &json!({"title": "HTTP record 2"}),
+            )
+            .await
+            .unwrap();
+        let ambig_http = client
+            .get(format!("{base}/record?collection={col}&rkey={rkey}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ambig_http.status(), StatusCode::BAD_REQUEST);
+
+        server.abort();
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
+            sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
+        }
     }
 }

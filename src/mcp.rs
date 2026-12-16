@@ -6,6 +6,9 @@ use tracing::error;
 use crate::embed::Embedder;
 use crate::store::{AggregateParams, InputError, QueryParams, Store};
 
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+
 /// Runs a newline-delimited JSON-RPC 2.0 MCP server over stdio.
 /// Exposes schema-agnostic discovery, structured + FTS + vector + hybrid RRF search,
 /// aggregations, full record/blob retrieval, and read-only SQL over the PDS vault.
@@ -40,30 +43,94 @@ pub async fn run_stdio(store: Store, enable_sql: bool, embedder: Option<Embedder
     Ok(())
 }
 
+fn invalid_request(id: Value, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32600, "message": message.into() }
+    })
+}
+
+fn invalid_params(id: Value, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32602, "message": message.into() }
+    })
+}
+
+fn is_valid_request_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
 /// Handles a single JSON-RPC 2.0 MCP message (used by both stdio and Streamable HTTP `/mcp`).
-/// Returns `None` for notifications (messages with no `id`).
+/// Returns `None` only for valid notifications (JSON-RPC objects omitting `"id"`).
+/// Malformed envelopes (including `"id": null`) return JSON-RPC `-32600 Invalid Request`.
 pub async fn handle_message(
     store: &Store,
     enable_sql: bool,
     embedder: Option<&Embedder>,
     req: Value,
 ) -> Option<Value> {
-    let id = req.get("id").cloned()?;
-    if id.is_null() {
-        return None;
+    let Some(obj) = req.as_object() else {
+        return Some(invalid_request(
+            Value::Null,
+            "Invalid Request: expected JSON-RPC object",
+        ));
+    };
+
+    let has_id = obj.contains_key("id");
+    let valid_id = obj.get("id").filter(|v| is_valid_request_id(v)).cloned();
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(invalid_request(
+            valid_id.unwrap_or(Value::Null),
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
     }
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    if has_id && valid_id.is_none() {
+        return Some(invalid_request(
+            Value::Null,
+            "Invalid Request: id must be a string or integer (null is not allowed)",
+        ));
+    }
+
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        return Some(invalid_request(
+            valid_id.unwrap_or(Value::Null),
+            "Invalid Request: method must be a non-empty string",
+        ));
+    };
+
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Some(invalid_request(
+                valid_id.unwrap_or(Value::Null),
+                "Invalid Request: params must be an object",
+            ));
+        }
+    };
+
+    // Valid notification (no `id` member): no JSON-RPC response is emitted.
+    let id = valid_id?;
 
     let response = match method {
         "initialize" => {
             let requested = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
-                .unwrap_or("2025-03-26");
-            let version = match requested {
-                "2024-11-05" | "2025-03-26" | "2025-06-18" => requested,
-                _ => "2025-03-26",
+                .unwrap_or(LATEST_PROTOCOL_VERSION);
+            let version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                LATEST_PROTOCOL_VERSION
             };
             json!({
                 "jsonrpc": "2.0",
@@ -93,11 +160,26 @@ pub async fn handle_message(
             }
         }),
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(invalid_params(
+                    id,
+                    "Invalid params: tools/call requires non-empty string 'name'",
+                ));
+            };
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(invalid_params(
+                        id,
+                        "Invalid params: tools/call 'arguments' must be an object",
+                    ));
+                }
+            };
             match dispatch_tool(store, enable_sql, embedder, name, args).await {
                 Ok(value) => json!({
                     "jsonrpc": "2.0",
@@ -152,21 +234,25 @@ async fn write_line(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<()>
     Ok(())
 }
 
-fn tool_definitions(enable_sql: bool) -> Vec<Value> {
+pub fn tool_definitions(enable_sql: bool) -> Vec<Value> {
+    let read_only_annotations = json!({ "readOnlyHint": true });
     let mut tools = vec![
         json!({
             "name": "vault_status",
             "description": "Report total indexed records, indexed Space/repo blobs, collections, and sync cursors.",
+            "annotations": read_only_annotations,
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "list_collections",
             "description": "List all ATProto collections indexed across public repos and personalspaces, with active counts and date spans.",
+            "annotations": read_only_annotations,
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "describe_collection",
             "description": "Inspect the inferred schema (field names, JSON types, non-null counts, sample values) of any protean ATProto collection.",
+            "annotations": read_only_annotations,
             "inputSchema": {
                 "type": "object",
                 "required": ["collection"],
@@ -179,10 +265,12 @@ fn tool_definitions(enable_sql: bool) -> Vec<Value> {
         json!({
             "name": "query_records",
             "description": "Search and filter records schema-agnostically across record JSONB metadata (GIN @>), full-text search (records + compressed Space blobs), exact substring/code symbols (pg_trgm), and date ranges.",
+            "annotations": read_only_annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "space_uri": { "type": "string" },
+                    "repo_did": { "type": "string", "description": "Optional repository DID filter (e.g. did:plc:...)" },
                     "collection": { "type": "string" },
                     "contains": { "type": "object", "description": "JSONB containment filter (e.g. {\"harness\": \"codex\", \"project\": \"my-app\"})" },
                     "q": { "type": "string", "description": "Search query (uses `mode`: fts | vector | hybrid)" },
@@ -199,6 +287,7 @@ fn tool_definitions(enable_sql: bool) -> Vec<Value> {
         json!({
             "name": "aggregate_records",
             "description": "Group and aggregate records by any dot-separated JSON field path (e.g. 'harness', 'project', 'machine'), with optional numeric sum/avg.",
+            "annotations": read_only_annotations,
             "inputSchema": {
                 "type": "object",
                 "required": ["group_by"],
@@ -217,13 +306,14 @@ fn tool_definitions(enable_sql: bool) -> Vec<Value> {
         }),
         json!({
             "name": "get_record",
-            "description": "Fetch a single record and any extracted text from its referenced blobs (e.g. full redacted session transcript).",
+            "description": "Fetch a single record and any extracted text from its referenced blobs (e.g. full redacted session transcript). `space_uri` and `repo_did` may be omitted when `(collection, rkey)` is unambiguous.",
+            "annotations": read_only_annotations,
             "inputSchema": {
                 "type": "object",
-                "required": ["space_uri", "repo_did", "collection", "rkey"],
+                "required": ["collection", "rkey"],
                 "properties": {
-                    "space_uri": { "type": "string" },
-                    "repo_did": { "type": "string" },
+                    "space_uri": { "type": "string", "description": "Optional space URI ('public' or 'at:space/...') when unambiguous" },
+                    "repo_did": { "type": "string", "description": "Optional repository DID when unambiguous" },
                     "collection": { "type": "string" },
                     "rkey": { "type": "string" }
                 }
@@ -235,6 +325,7 @@ fn tool_definitions(enable_sql: bool) -> Vec<Value> {
         tools.push(json!({
             "name": "sql_query",
             "description": "Execute a safe read-only PostgreSQL SELECT query across atproto_records, atproto_blobs, atproto_chunks, sync_cursors, and v_collection_stats (runs in READ ONLY transaction with 5s timeout). Use atproto_chunks (search_vec / content) for full-text and substring SQL queries.",
+            "annotations": read_only_annotations,
             "inputSchema": {
                 "type": "object",
                 "required": ["sql"],
@@ -253,6 +344,14 @@ fn input_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(InputError(msg.into()))
 }
 
+fn optional_str_arg<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(input_err(format!("Field '{field}' must be a string"))),
+    }
+}
+
 async fn dispatch_tool(
     store: &Store,
     enable_sql: bool,
@@ -267,7 +366,7 @@ async fn dispatch_tool(
             let collection = args["collection"]
                 .as_str()
                 .ok_or_else(|| input_err("Missing required field: collection"))?;
-            let space_uri = args["space_uri"].as_str();
+            let space_uri = optional_str_arg(&args, "space_uri")?;
             let desc = store.describe_collection(collection, space_uri).await?;
             Ok(serde_json::to_value(desc)?)
         }
@@ -284,21 +383,20 @@ async fn dispatch_tool(
             Ok(json!({ "buckets": buckets }))
         }
         "get_record" => {
-            let space_uri = args["space_uri"]
-                .as_str()
-                .ok_or_else(|| input_err("Missing space_uri"))?;
-            let repo_did = args["repo_did"]
-                .as_str()
-                .ok_or_else(|| input_err("Missing repo_did"))?;
-            let collection = args["collection"]
-                .as_str()
+            let space_uri = optional_str_arg(&args, "space_uri")?;
+            let repo_did = optional_str_arg(&args, "repo_did")?;
+            let collection = args
+                .get("collection")
+                .and_then(Value::as_str)
                 .ok_or_else(|| input_err("Missing collection"))?;
-            let rkey = args["rkey"]
-                .as_str()
+            let rkey = args
+                .get("rkey")
+                .and_then(Value::as_str)
                 .ok_or_else(|| input_err("Missing rkey"))?;
             let detail = store
-                .get_record(space_uri, repo_did, collection, rkey)
-                .await?;
+                .get_record_optional(space_uri, repo_did, collection, rkey)
+                .await?
+                .ok_or_else(|| input_err("Record not found"))?;
             Ok(serde_json::to_value(detail)?)
         }
         "sql_query" => {
@@ -312,5 +410,280 @@ async fn dispatch_tool(
             store.read_only_sql(sql, max_rows).await
         }
         other => Err(input_err(format!("Unknown tool: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_definitions_include_readonly_annotations_and_updated_schemas() {
+        let tools = tool_definitions(true);
+        assert_eq!(tools.len(), 7);
+        for tool in &tools {
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                Value::Bool(true),
+                "tool {} should declare readOnlyHint: true",
+                tool["name"]
+            );
+        }
+
+        let query_tool = tools
+            .iter()
+            .find(|t| t["name"] == "query_records")
+            .unwrap();
+        assert!(query_tool["inputSchema"]["properties"]["repo_did"].is_object());
+
+        let get_tool = tools.iter().find(|t| t["name"] == "get_record").unwrap();
+        assert_eq!(get_tool["inputSchema"]["required"], json!(["collection", "rkey"]));
+
+        let sql_tool = tools.iter().find(|t| t["name"] == "sql_query").unwrap();
+        assert!(
+            sql_tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("atproto_chunks")
+        );
+
+        let tools_no_sql = tool_definitions(false);
+        assert_eq!(tools_no_sql.len(), 6);
+        assert!(tools_no_sql.iter().all(|t| t["name"] != "sql_query"));
+    }
+
+    #[tokio::test]
+    async fn validates_jsonrpc_envelopes_and_get_record_ergonomics() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+
+        // 1. Invalid JSON-RPC envelopes must return -32600 instead of None
+        for bad in [
+            json!(42),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+            json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 1}),
+            json!({"jsonrpc": "2.0", "id": {"nested": 1}, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": [1, 2]}),
+        ] {
+            let resp = handle_message(&store, false, None, bad.clone())
+                .await
+                .unwrap_or_else(|| panic!("expected -32600 response for {bad}"));
+            assert_eq!(resp["error"]["code"], -32600, "for payload {bad}");
+        }
+
+        // 2. Valid notification (absent `id`) returns None
+        assert!(
+            handle_message(
+                &store,
+                false,
+                None,
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            )
+            .await
+            .is_none()
+        );
+
+        // 3. `initialize` negotiates 2025-06-18
+        let init = handle_message(
+            &store,
+            false,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+        // 3b. `tools/call` invalid params (-32602) and `"arguments": null` normalization
+        for bad_call in [
+            json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": 123}}),
+            json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "vault_status", "arguments": [1, 2]}}),
+        ] {
+            let resp = handle_message(&store, false, None, bad_call.clone())
+                .await
+                .unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "for payload {bad_call}");
+        }
+        let null_args_query = handle_message(
+            &store,
+            false,
+            None,
+            json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "query_records", "arguments": null}}),
+        )
+        .await
+        .unwrap();
+        assert!(null_args_query["result"].get("isError").is_none());
+
+        // 4. `get_record` miss returns `isError: true` with `"Record not found"`,
+        //    and non-string optional filters are rejected rather than widened
+        let bad_filter = handle_message(
+            &store,
+            false,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_record",
+                    "arguments": {
+                        "space_uri": 123,
+                        "collection": "org.example.missing",
+                        "rkey": "x"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_filter["result"]["isError"], true);
+        assert!(
+            bad_filter["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("space_uri")
+        );
+
+        let miss = handle_message(
+            &store,
+            false,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_record",
+                    "arguments": {
+                        "collection": "org.example.missing",
+                        "rkey": "does-not-exist-issue-13"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(miss["result"]["isError"], true);
+        assert!(
+            miss["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Record not found")
+        );
+
+        // 5. Unambiguous & ambiguous `get_record` omitting `space_uri`/`repo_did`
+        let space1 = "at:space/test/issue-13-s1";
+        let space2 = "at:space/test/issue-13-s2";
+        let did = "did:plc:testissue13mcp";
+        let col = "org.example.mcp.note";
+        let rkey_unique = "rkey-unique-13";
+        let rkey_shared = "rkey-shared-13";
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
+            sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
+        }
+
+        store
+            .upsert_record(
+                space1,
+                did,
+                col,
+                rkey_unique,
+                "cid-u1",
+                None,
+                &json!({"title": "Unique record"}),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_record(
+                space1,
+                did,
+                col,
+                rkey_shared,
+                "cid-s1",
+                None,
+                &json!({"title": "Shared s1"}),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_record(
+                space2,
+                did,
+                col,
+                rkey_shared,
+                "cid-s2",
+                None,
+                &json!({"title": "Shared s2"}),
+            )
+            .await
+            .unwrap();
+
+        // Unambiguous lookup without space_uri / repo_did succeeds
+        let found = handle_message(
+            &store,
+            false,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_record",
+                    "arguments": { "collection": col, "rkey": rkey_unique }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(found["result"].get("isError").is_none());
+        let body: Value =
+            serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["space_uri"], space1);
+        assert_eq!(body["repo_did"], did);
+
+        // Ambiguous lookup without space_uri returns isError: true
+        let ambig = handle_message(
+            &store,
+            false,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_record",
+                    "arguments": { "collection": col, "rkey": rkey_shared }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ambig["result"]["isError"], true);
+        assert!(
+            ambig["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Ambiguous")
+        );
+
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
+            sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
+        }
     }
 }

@@ -21,7 +21,7 @@ export ATLENS_API_TOKENS='reader:read:$argon2id$...'
 | `GET` | `/collections/{collection}` | `read` | Infer schema for a collection (`?space=...`) |
 | `POST` | `/query` | `read` | JSONB containment, FTS / vector / hybrid RRF, substring, date range |
 | `POST` | `/aggregate` | `read` | Group-by and optional numeric sum/avg over a JSON path |
-| `GET` | `/record` | `read` | Fetch full record + extracted blob text (`?space=&did=&collection=&rkey=`) |
+| `GET` | `/record` | `read` | Fetch full record + extracted blob text (`?collection=&rkey=` plus optional `&space=&did=`) |
 | `POST` | `/sql` | `sql` | Sandboxed read-only SQL (disable with `--disable-sql`) |
 | `POST` | `/mcp` | `read` / `sql` | Stateless Streamable HTTP MCP endpoint (`sql_query` requires `sql` scope) |
 

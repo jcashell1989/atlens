@@ -1558,29 +1558,66 @@ impl Store {
         collection: &str,
         rkey: &str,
     ) -> Result<Option<RecordDetail>> {
-        if [space_uri, repo_did, collection, rkey]
-            .iter()
+        self.get_record_optional(Some(space_uri), Some(repo_did), collection, rkey)
+            .await
+    }
+
+    /// Fetches a single active record plus its extracted blob text.
+    /// `space_uri` and `repo_did` may be omitted when `(collection, rkey)` uniquely
+    /// identifies a single record; returns `InputError` if multiple records match.
+    pub async fn get_record_optional(
+        &self,
+        space_uri: Option<&str>,
+        repo_did: Option<&str>,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<Option<RecordDetail>> {
+        let space_uri = space_uri.map(str::trim).filter(|s| !s.is_empty());
+        let repo_did = repo_did.map(str::trim).filter(|s| !s.is_empty());
+        let collection = collection.trim();
+        let rkey = rkey.trim();
+
+        if collection.is_empty() || rkey.is_empty() {
+            return input_bail("collection and rkey must not be empty");
+        }
+        if [space_uri, repo_did, Some(collection), Some(rkey)]
+            .into_iter()
+            .flatten()
             .any(|s| s.contains('\0'))
         {
             return input_bail("NUL bytes are not allowed in query parameters");
         }
-        let row = sqlx::query(
-            r#"
-            SELECT space_uri, repo_did, collection, rkey, cid, record, blob_cids, record_created_at
-            FROM atproto_records
-            WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4 AND deleted_at IS NULL
-            "#,
-        )
-        .bind(space_uri)
-        .bind(repo_did)
-        .bind(collection)
-        .bind(rkey)
-        .fetch_optional(&self.pool)
-        .await?;
 
-        let Some(r) = row else {
+        let mut qb = QueryBuilder::new(
+            "SELECT space_uri, repo_did, collection, rkey, cid, record, blob_cids, record_created_at \
+             FROM atproto_records \
+             WHERE deleted_at IS NULL AND collection = ",
+        );
+        qb.push_bind(collection);
+        qb.push(" AND rkey = ");
+        qb.push_bind(rkey);
+        if let Some(space) = space_uri {
+            qb.push(" AND space_uri = ");
+            qb.push_bind(space);
+        }
+        if let Some(did) = repo_did {
+            qb.push(" AND repo_did = ");
+            qb.push_bind(did);
+        }
+        qb.push(" LIMIT 2");
+
+        let mut rows = qb.build().fetch_all(&self.pool).await?;
+        if rows.is_empty() {
             return Ok(None);
-        };
+        }
+        if rows.len() > 1 {
+            return input_bail(
+                "Ambiguous record lookup: multiple records match this collection and rkey; specify space_uri and/or repo_did",
+            );
+        }
+        let r = rows.remove(0);
+        let matched_space: String = r.get("space_uri");
+        let matched_did: String = r.get("repo_did");
         let blob_cids: Vec<String> = r.get("blob_cids");
         let blobs = if blob_cids.is_empty() {
             Vec::new()
@@ -1592,8 +1629,8 @@ impl Store {
                 WHERE space_uri = $1 AND repo_did = $2 AND cid = ANY($3)
                 "#,
             )
-            .bind(space_uri)
-            .bind(repo_did)
+            .bind(&matched_space)
+            .bind(&matched_did)
             .bind(&blob_cids)
             .fetch_all(&self.pool)
             .await?;
@@ -1611,8 +1648,8 @@ impl Store {
         };
 
         Ok(Some(RecordDetail {
-            space_uri: r.get("space_uri"),
-            repo_did: r.get("repo_did"),
+            space_uri: matched_space,
+            repo_did: matched_did,
             collection: r.get("collection"),
             rkey: r.get("rkey"),
             cid: r.get("cid"),
