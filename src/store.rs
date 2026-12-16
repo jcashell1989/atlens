@@ -188,9 +188,8 @@ impl Store {
             .connect(database_url)
             .await
             .context("Failed to connect to PostgreSQL")?;
-        let readonly_pool = match std::env::var("ATLENS_READONLY_DATABASE_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let readonly_pool = match crate::config::env_non_empty("ATLENS_READONLY_DATABASE_URL")
+            .map(|s| s.trim().to_string())
         {
             Some(ro_url) => Some(
                 PgPoolOptions::new()

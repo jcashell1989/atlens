@@ -135,6 +135,32 @@ pub fn mint_token() -> Result<(String, String)> {
     Ok((raw, phc))
 }
 
+/// Validate a token label and format a `name:scope:$argon2id$...` entry as a
+/// single-quoted `.env` assignment so Docker Compose and dotenv loaders do not
+/// interpolate `$argon2id`, `$v`, `$m`, etc.
+pub fn validate_token_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("Token name cannot be empty");
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, ':' | ';' | '#' | '\'' | '"')
+    }) {
+        bail!(
+            "Invalid token name '{trimmed}': must not contain whitespace, control characters, quotes, ':', ';', or '#'"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Format a `name:scope:$argon2id$...` entry as a single-quoted `.env` assignment.
+pub fn format_dotenv_token_entry(entry: &str) -> Result<String> {
+    if entry.chars().any(|c| matches!(c, '\'' | '\n' | '\r')) {
+        bail!("Token entry cannot contain single quotes or newlines for .env formatting");
+    }
+    Ok(format!("ATLENS_API_TOKENS='{entry}'"))
+}
+
 #[derive(Clone)]
 struct CachedAuth {
     name: String,
@@ -768,5 +794,25 @@ mod tests {
         let parsed = HashedToken::parse_list(&file_content).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "reader");
+    }
+
+    #[test]
+    fn formats_single_quoted_dotenv_token_entry() {
+        let (_raw, phc) = mint_token().unwrap();
+        let entry = format!("reader:read:{phc}");
+        let dotenv = format_dotenv_token_entry(&entry).unwrap();
+        assert!(dotenv.starts_with("ATLENS_API_TOKENS='reader:read:$argon2id$"));
+        assert!(dotenv.ends_with('\''));
+        assert_eq!(dotenv, format!("ATLENS_API_TOKENS='{entry}'"));
+
+        assert_eq!(validate_token_name(" reader-1 ").unwrap(), "reader-1");
+        assert!(validate_token_name("").is_err());
+        assert!(validate_token_name("   ").is_err());
+        assert!(validate_token_name("alice's").is_err());
+        assert!(validate_token_name("#comment\nreader").is_err());
+        assert!(validate_token_name("bad:name").is_err());
+        assert!(validate_token_name("bad;name").is_err());
+        assert!(format_dotenv_token_entry("alice's:read:$argon2id$x").is_err());
+        assert!(format_dotenv_token_entry("a\nb:read:$argon2id$x").is_err());
     }
 }

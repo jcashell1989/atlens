@@ -6,7 +6,7 @@ use std::time::Duration;
 use tracing::{error, info};
 
 use atlens::{
-    config::{PdsCredentials, database_url},
+    config::{PdsCredentials, database_url, env_non_empty, non_empty},
     embed::Embedder,
     http,
     ingest::{PushSessionArgs, push_session},
@@ -15,6 +15,38 @@ use atlens::{
     store::{AggregateParams, QueryParams, SearchMode, Store},
     sync::{SyncOptions, sync_once},
 };
+
+const DEFAULT_EMBED_MODEL: &str = "BAAI/bge-small-en-v1.5";
+
+fn parse_u64_or_default<const DEFAULT: u64>(raw: &str) -> std::result::Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(DEFAULT)
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| format!("invalid integer '{raw}': {e}"))
+    }
+}
+
+fn parse_usize_or_default<const DEFAULT: usize>(raw: &str) -> std::result::Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(DEFAULT)
+    } else {
+        trimmed
+            .parse::<usize>()
+            .map_err(|e| format!("invalid integer '{raw}': {e}"))
+    }
+}
+
+fn parse_bool_or_false(raw: &str) -> std::result::Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "0" | "no" | "off" => Ok(false),
+        "true" | "1" | "yes" | "on" => Ok(true),
+        _ => Err(format!("invalid boolean '{raw}' (expected true or false)")),
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -44,8 +76,8 @@ struct Cli {
     embed_url: Option<String>,
 
     /// Embedding model name (e.g. BAAI/bge-small-en-v1.5 or Qwen/Qwen3-Embedding-0.6B)
-    #[arg(long, env = "EMBED_MODEL", default_value = "BAAI/bge-small-en-v1.5", global = true)]
-    embed_model: String,
+    #[arg(long, env = "EMBED_MODEL", global = true)]
+    embed_model: Option<String>,
 
     /// Optional API key for the embeddings endpoint
     #[arg(long, env = "EMBED_API_KEY", global = true)]
@@ -95,7 +127,15 @@ enum Commands {
         #[arg(long, env = "ATLENS_API_TOKEN")]
         api_token: Option<String>,
         /// Explicitly allow binding a non-loopback address without authentication tokens
-        #[arg(long, env = "ATLENS_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+        #[arg(
+            long,
+            env = "ATLENS_ALLOW_UNAUTHENTICATED",
+            default_value_t = false,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = clap::ArgAction::Set,
+            value_parser = parse_bool_or_false
+        )]
         allow_unauthenticated: bool,
         /// Allowed CORS origins (comma-separated, e.g. https://app.example.com). Disabled by default.
         #[arg(long, env = "ATLENS_CORS_ORIGINS", value_delimiter = ',')]
@@ -104,19 +144,27 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         sync_interval_secs: u64,
         /// Optional background embedding interval in seconds (0 = disabled; requires EMBED_URL)
-        #[arg(long, env = "ATLENS_EMBED_INTERVAL_SECS", default_value_t = 0)]
+        #[arg(long, env = "ATLENS_EMBED_INTERVAL_SECS", default_value_t = 0, value_parser = parse_u64_or_default::<0>)]
         embed_interval_secs: u64,
         /// Batch size for background embedding ticks
-        #[arg(long, env = "ATLENS_EMBED_BATCH_SIZE", default_value_t = 4)]
+        #[arg(long, env = "ATLENS_EMBED_BATCH_SIZE", default_value_t = 4, value_parser = parse_usize_or_default::<4>)]
         embed_batch_size: usize,
         /// Concurrency for background embedding ticks (use 1 on shared GPU TEI)
-        #[arg(long, env = "ATLENS_EMBED_CONCURRENCY", default_value_t = 1)]
+        #[arg(long, env = "ATLENS_EMBED_CONCURRENCY", default_value_t = 1, value_parser = parse_usize_or_default::<1>)]
         embed_concurrency: usize,
         /// Max chunks embedded per background tick
-        #[arg(long, env = "ATLENS_EMBED_MAX_CHUNKS_PER_TICK", default_value_t = 32)]
+        #[arg(long, env = "ATLENS_EMBED_MAX_CHUNKS_PER_TICK", default_value_t = 32, value_parser = parse_usize_or_default::<32>)]
         embed_max_chunks_per_tick: usize,
         /// Only embed record lead chunks (chunk 0) in background ticks
-        #[arg(long, env = "ATLENS_EMBED_LEAD_ONLY", default_value_t = false)]
+        #[arg(
+            long,
+            env = "ATLENS_EMBED_LEAD_ONLY",
+            default_value_t = false,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = clap::ArgAction::Set,
+            value_parser = parse_bool_or_false
+        )]
         embed_lead_only: bool,
     },
     /// Run the MCP server over stdio for headless AI agents (Claude Code, Codex, etc.)
@@ -252,16 +300,23 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Send logs to stderr so MCP stdio and JSON CLI output on stdout stay spotless
+    let log_filter = env_non_empty("RUST_LOG")
+        .and_then(|spec| tracing_subscriber::EnvFilter::try_new(spec.trim()).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter)
         .init();
 
-    let embedder = match cli.embed_url.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(url) => Some(Embedder::new(url, &cli.embed_model, cli.embed_api_key)?),
+    let embed_model = non_empty(cli.embed_model)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string());
+    let embedder = match non_empty(cli.embed_url) {
+        Some(url) => Some(Embedder::new(
+            url.trim(),
+            &embed_model,
+            non_empty(cli.embed_api_key),
+        )?),
         None => None,
     };
 
@@ -535,15 +590,19 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&st)?);
         }
         Commands::MintToken { name, scope } => {
+            let name = http::validate_token_name(&name)?;
+            let scope = scope.trim();
             let (raw, phc) = http::mint_token()?;
             let entry = format!("{name}:{scope}:{phc}");
             // Validate scope format immediately
             let _ = http::HashedToken::parse_list(&entry)?;
+            let dotenv_entry = http::format_dotenv_token_entry(&entry)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "token": raw,
                     "argon2idEntry": entry,
+                    "dotenvEntry": dotenv_entry,
                 }))?
             );
         }
@@ -562,6 +621,10 @@ async fn main() -> Result<()> {
             tags,
             summary,
         } => {
+            let space = space.trim().to_string();
+            if space.is_empty() {
+                anyhow::bail!("Missing target space URI (--space or PDS_PERSONAL_SPACE)");
+            }
             let creds = PdsCredentials::from_env_or_args(cli.pds_url, cli.identifier, cli.password)?;
             let mut pds = PdsClient::new(&creds.pds_url)?;
             pds.login(&creds.identifier, &creds.password).await?;
@@ -599,5 +662,76 @@ fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>> {
                 .with_timezone(&Utc),
         )),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_empty_numeric_and_bool_defaults() {
+        assert_eq!(parse_u64_or_default::<0>(""), Ok(0));
+        assert_eq!(parse_u64_or_default::<30>("   "), Ok(30));
+        assert_eq!(parse_u64_or_default::<0>(" 45 "), Ok(45));
+        assert!(parse_u64_or_default::<0>("abc").is_err());
+
+        assert_eq!(parse_usize_or_default::<4>(""), Ok(4));
+        assert_eq!(parse_usize_or_default::<32>(" 16 "), Ok(16));
+
+        assert_eq!(parse_bool_or_false(""), Ok(false));
+        assert_eq!(parse_bool_or_false("   "), Ok(false));
+        assert_eq!(parse_bool_or_false("false"), Ok(false));
+        assert_eq!(parse_bool_or_false("true"), Ok(true));
+        assert_eq!(parse_bool_or_false("1"), Ok(true));
+        assert!(parse_bool_or_false("maybe").is_err());
+    }
+
+    #[test]
+    fn serve_accepts_bare_bool_flags_and_empty_values() {
+        let cli = Cli::try_parse_from([
+            "atlens",
+            "serve",
+            "--allow-unauthenticated",
+            "--embed-lead-only",
+            "--embed-interval-secs",
+            "",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Serve {
+                allow_unauthenticated,
+                embed_lead_only,
+                embed_interval_secs,
+                ..
+            } => {
+                assert!(allow_unauthenticated);
+                assert!(embed_lead_only);
+                assert_eq!(embed_interval_secs, 0);
+            }
+            _ => panic!("expected Serve command"),
+        }
+
+        // Empty and whitespace-only values must resolve to `false`, never triggering `default_missing_value`
+        for empty in ["", "   "] {
+            let cli_empty = Cli::try_parse_from([
+                "atlens",
+                "serve",
+                &format!("--allow-unauthenticated={empty}"),
+                &format!("--embed-lead-only={empty}"),
+            ])
+            .unwrap();
+            match cli_empty.command {
+                Commands::Serve {
+                    allow_unauthenticated,
+                    embed_lead_only,
+                    ..
+                } => {
+                    assert!(!allow_unauthenticated);
+                    assert!(!embed_lead_only);
+                }
+                _ => panic!("expected Serve command"),
+            }
+        }
     }
 }

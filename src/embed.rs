@@ -60,9 +60,10 @@ impl Embedder {
             .context("Failed to build embedder HTTP client")?;
         let query_timeout_secs = std::env::var("EMBED_QUERY_TIMEOUT_SECS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS);
+        let api_key = api_key.filter(|k| !k.trim().is_empty());
         Ok(Self {
             http,
             endpoint,

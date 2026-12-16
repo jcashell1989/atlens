@@ -6,7 +6,7 @@
 cp .env.example .env
 # Edit .env with your PDS_URL, PDS_ACCOUNT_HANDLE, PDS_ACCOUNT_PASSWORD (use an App Password on public PDSs)
 
-# Mint an Argon2id API token entry and paste it into ATLENS_API_TOKENS in .env (wrapped in single quotes: '...')
+# Mint an Argon2id API token entry and paste the printed `dotenvEntry` line into .env
 docker compose run --no-deps --rm atlens mint-token --name reader --scope read
 
 # Start Postgres (pgvector) + atlens HTTP/MCP server with background sync
