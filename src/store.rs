@@ -251,6 +251,8 @@ impl Store {
         let blob_cids: Vec<String> = blob_refs.iter().map(|b| b.cid.clone()).collect();
         let created_at = extract_created_at(clean_record.as_ref());
 
+        let mut tx = self.pool.begin().await?;
+
         sqlx::query(
             r#"
             INSERT INTO atproto_records (
@@ -280,14 +282,44 @@ impl Store {
         .bind(&search_text)
         .bind(&blob_cids)
         .bind(created_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .context("Failed to upsert record")?;
 
-        // Index metadata text chunks (`blob_cid = ""`)
-        self.replace_chunks(space_uri, repo_did, collection, rkey, "", &search_text)
-            .await?;
+        // Purge blob chunks that are no longer referenced by this record.
+        sqlx::query(
+            r#"
+            DELETE FROM atproto_chunks
+            WHERE space_uri = $1
+              AND repo_did = $2
+              AND collection = $3
+              AND rkey = $4
+              AND blob_cid <> ''
+              AND NOT (blob_cid = ANY($5))
+            "#,
+        )
+        .bind(space_uri)
+        .bind(repo_did)
+        .bind(collection)
+        .bind(rkey)
+        .bind(&blob_cids)
+        .execute(&mut *tx)
+        .await
+        .context("Failed to purge orphaned blob chunks")?;
 
+        // Index metadata text chunks (`blob_cid = ""`)
+        Self::replace_chunks_tx(
+            &mut tx,
+            space_uri,
+            repo_did,
+            collection,
+            rkey,
+            "",
+            &search_text,
+        )
+        .await?;
+
+        tx.commit().await?;
         Ok(blob_refs)
     }
 
@@ -433,8 +465,25 @@ impl Store {
         blob_cid: &str,
         text: &str,
     ) -> Result<usize> {
-        let chunks = chunk_text(text, CHUNK_TARGET_CHARS, CHUNK_OVERLAP_CHARS);
         let mut tx = self.pool.begin().await?;
+        let count = Self::replace_chunks_tx(
+            &mut tx, space_uri, repo_did, collection, rkey, blob_cid, text,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    async fn replace_chunks_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+        blob_cid: &str,
+        text: &str,
+    ) -> Result<usize> {
+        let chunks = chunk_text(text, CHUNK_TARGET_CHARS, CHUNK_OVERLAP_CHARS);
 
         // Trim any tail chunks if the updated text became shorter.
         sqlx::query(
@@ -446,7 +495,7 @@ impl Store {
         .bind(rkey)
         .bind(blob_cid)
         .bind(chunks.len() as i32)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         // Upsert chunks while preserving existing pgvector embeddings when content is unchanged.
@@ -484,10 +533,9 @@ impl Store {
             .bind(idx as i32)
             .bind(chunk)
             .bind(char_count)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(chunks.len())
     }
 
@@ -2053,6 +2101,210 @@ mod tests {
             detail.blobs[0].text_content.as_deref(),
             Some("terminaloutputclean")
         );
+
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_record_purges_orphaned_blob_chunks() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let space = "at:space/test/issue-4-orphan-chunks";
+        let did = "did:plc:testissue4orphans";
+        let collection = "org.example.agent.session";
+        let rkey = "sess-evolving-1";
+        let other_rkey = "sess-sibling-2";
+        let cid_a = "bafkreiorphancida";
+        let cid_b = "bafkreiorphancidb";
+
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+
+        // 1. Insert target record and sibling record both referencing CID_A
+        let rec_v1 = json!({
+            "$type": collection,
+            "title": "Evolving session metadata",
+            "transcriptBlob": {
+                "$type": "blob",
+                "ref": { "$link": cid_a },
+                "mimeType": "application/zstd",
+                "size": 100
+            }
+        });
+        let sibling_rec = json!({
+            "$type": collection,
+            "title": "Sibling session",
+            "transcriptBlob": {
+                "$type": "blob",
+                "ref": { "$link": cid_a },
+                "mimeType": "application/zstd",
+                "size": 100
+            }
+        });
+        store
+            .upsert_record(space, did, collection, rkey, "cid-rec-1", Some("r1"), &rec_v1)
+            .await
+            .unwrap();
+        store
+            .upsert_blob(
+                space,
+                did,
+                collection,
+                rkey,
+                cid_a,
+                Some("text/plain"),
+                Some(32),
+                Some("orphancheckalpha unique blob v1"),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_record(
+                space,
+                did,
+                collection,
+                other_rkey,
+                "cid-sib-1",
+                Some("r1"),
+                &sibling_rec,
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_blob_chunks_for_record(space, did, collection, other_rkey, cid_a)
+            .await
+            .unwrap();
+
+        // 2. Update target record in place to replace CID_A with CID_B
+        let rec_v2 = json!({
+            "$type": collection,
+            "title": "Evolving session metadata",
+            "transcriptBlob": {
+                "$type": "blob",
+                "ref": { "$link": cid_b },
+                "mimeType": "application/zstd",
+                "size": 120
+            }
+        });
+        store
+            .upsert_record(space, did, collection, rkey, "cid-rec-2", Some("r2"), &rec_v2)
+            .await
+            .unwrap();
+        store
+            .upsert_blob(
+                space,
+                did,
+                collection,
+                rkey,
+                cid_b,
+                Some("text/plain"),
+                Some(32),
+                Some("orphancheckbeta unique blob v2"),
+            )
+            .await
+            .unwrap();
+
+        // CID_A chunks must be purged from target record, while CID_B and metadata chunks remain
+        let target_cids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT blob_cid FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4 ORDER BY blob_cid",
+        )
+        .bind(space)
+        .bind(did)
+        .bind(collection)
+        .bind(rkey)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(target_cids, vec!["".to_string(), cid_b.to_string()]);
+
+        // Searching for old CID_A text should only match sibling_rec, not target rkey
+        let hits_alpha = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("orphancheckalpha".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits_alpha.len(), 1);
+        assert_eq!(hits_alpha[0].rkey, other_rkey);
+
+        // Searching for new CID_B text should match target rkey
+        let hits_beta = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("orphancheckbeta".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits_beta.len(), 1);
+        assert_eq!(hits_beta[0].rkey, rkey);
+        assert_eq!(hits_beta[0].matched_blob_cid.as_deref(), Some(cid_b));
+
+        // 3. Update target record to remove all blobs completely
+        let rec_v3 = json!({
+            "$type": collection,
+            "title": "Evolving session metadata without blobs"
+        });
+        store
+            .upsert_record(space, did, collection, rkey, "cid-rec-3", Some("r3"), &rec_v3)
+            .await
+            .unwrap();
+
+        let target_cids_after_clear: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT blob_cid FROM atproto_chunks WHERE space_uri = $1 AND repo_did = $2 AND collection = $3 AND rkey = $4 ORDER BY blob_cid",
+        )
+        .bind(space)
+        .bind(did)
+        .bind(collection)
+        .bind(rkey)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(target_cids_after_clear, vec!["".to_string()]);
+
+        let hits_beta_after_clear = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("orphancheckbeta".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hits_beta_after_clear.is_empty());
 
         for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
             let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
