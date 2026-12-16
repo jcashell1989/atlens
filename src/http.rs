@@ -11,10 +11,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use chrono::{DateTime, Utc};
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -328,12 +330,78 @@ pub fn ensure_bind_auth_policy(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct SyncHealthInner {
+    interval_secs: u64,
+    last_success_at: Option<DateTime<Utc>>,
+    last_error_at: Option<DateTime<Utc>>,
+    consecutive_failures: u32,
+}
+
+/// Thread-safe tracker for background sync loop health surfaced by `/readyz`.
+/// Intentionally stores only timestamps and failure counts (never raw error text)
+/// so unauthenticated readiness probes cannot leak upstream URLs or credentials.
+#[derive(Clone, Debug)]
+pub struct SyncHealth {
+    inner: Arc<RwLock<SyncHealthInner>>,
+}
+
+impl SyncHealth {
+    pub fn new(interval_secs: u64) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(SyncHealthInner {
+                interval_secs,
+                ..Default::default()
+            })),
+        }
+    }
+
+    pub fn record_success(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_success_at = Some(Utc::now());
+            guard.consecutive_failures = 0;
+        }
+    }
+
+    pub fn record_failure(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_error_at = Some(Utc::now());
+            guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        if let Ok(guard) = self.inner.read() {
+            let stale = guard.interval_secs > 0
+                && guard.last_success_at.is_some_and(|ts| {
+                    let max_age_secs =
+                        i64::try_from(guard.interval_secs.saturating_mul(3).max(60))
+                            .unwrap_or(i64::MAX);
+                    (Utc::now() - ts).num_seconds() > max_age_secs
+                });
+            let healthy = guard.consecutive_failures == 0 && !stale;
+            json!({
+                "enabled": true,
+                "healthy": healthy,
+                "stale": stale,
+                "intervalSecs": guard.interval_secs,
+                "consecutiveFailures": guard.consecutive_failures,
+                "lastSuccessAt": guard.last_success_at,
+                "lastErrorAt": guard.last_error_at,
+            })
+        } else {
+            json!({ "enabled": true, "healthy": false })
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
     pub enable_sql: bool,
     pub verifier: TokenVerifier,
     pub embedder: Option<Embedder>,
+    pub sync_health: Option<SyncHealth>,
 }
 
 impl AppState {
@@ -453,7 +521,8 @@ async fn require_authenticated(
 pub fn router(state: AppState, cors_origins: &[String]) -> Result<Router> {
     let public_routes = Router::new()
         .route("/healthz", get(health))
-        .route("/health", get(health));
+        .route("/health", get(health))
+        .route("/readyz", get(ready));
 
     let protected_routes = Router::new()
         .route("/status", get(status))
@@ -507,35 +576,148 @@ pub async fn serve(
     allow_unauthenticated: bool,
     cors_origins: Vec<String>,
 ) -> Result<()> {
-    let addr: SocketAddr = bind.parse().context("Invalid bind address")?;
-    let verifier = TokenVerifier::new(tokens);
-    ensure_bind_auth_policy(&addr, verifier.is_open(), allow_unauthenticated)?;
-    let auth_mode = if verifier.is_open() {
-        if addr.ip().is_loopback() {
-            "open (loopback only)"
+    serve_with_shutdown(
+        bind,
+        store,
+        enable_sql,
+        tokens,
+        embedder,
+        allow_unauthenticated,
+        cors_origins,
+        None,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+
+/// A validated and bound HTTP server ready to accept traffic.
+/// Separating [`BoundServer::bind`] from [`BoundServer::serve_with_shutdown`] lets callers
+/// validate bind addresses, auth policy, CORS origins, and port availability *before*
+/// spawning background sync or embedding tasks.
+pub struct BoundServer {
+    listener: tokio::net::TcpListener,
+    app: Router,
+    addr: SocketAddr,
+    auth_mode: &'static str,
+}
+
+impl BoundServer {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind(
+        bind: &str,
+        store: Store,
+        enable_sql: bool,
+        tokens: Vec<HashedToken>,
+        embedder: Option<Embedder>,
+        allow_unauthenticated: bool,
+        cors_origins: Vec<String>,
+        sync_health: Option<SyncHealth>,
+    ) -> Result<Self> {
+        let addr: SocketAddr = bind.parse().context("Invalid bind address")?;
+        let verifier = TokenVerifier::new(tokens);
+        ensure_bind_auth_policy(&addr, verifier.is_open(), allow_unauthenticated)?;
+        let auth_mode = if verifier.is_open() {
+            if addr.ip().is_loopback() {
+                "open (loopback only)"
+            } else {
+                "open (--allow-unauthenticated)"
+            }
         } else {
-            "open (--allow-unauthenticated)"
-        }
-    } else {
-        "argon2id+blake3-cache"
-    };
-    let app = router(
-        AppState {
-            store,
-            enable_sql,
-            verifier,
-            embedder,
-        },
-        &cors_origins,
-    )?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!(%addr, auth_mode, "atlens HTTP query server listening");
-    axum::serve(listener, app).await?;
-    Ok(())
+            "argon2id+blake3-cache"
+        };
+        let app = router(
+            AppState {
+                store,
+                enable_sql,
+                verifier,
+                embedder,
+                sync_health,
+            },
+            &cors_origins,
+        )?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let bound_addr = listener.local_addr().unwrap_or(addr);
+        Ok(Self {
+            listener,
+            app,
+            addr: bound_addr,
+            auth_mode,
+        })
+    }
+
+    pub async fn serve_with_shutdown<F>(self, shutdown: F) -> Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        info!(addr = %self.addr, auth_mode = self.auth_mode, "atlens HTTP query server listening");
+        axum::serve(self.listener, self.app)
+            .with_graceful_shutdown(shutdown)
+            .await?;
+        info!("atlens HTTP query server shut down cleanly");
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_shutdown<F>(
+    bind: &str,
+    store: Store,
+    enable_sql: bool,
+    tokens: Vec<HashedToken>,
+    embedder: Option<Embedder>,
+    allow_unauthenticated: bool,
+    cors_origins: Vec<String>,
+    sync_health: Option<SyncHealth>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    BoundServer::bind(
+        bind,
+        store,
+        enable_sql,
+        tokens,
+        embedder,
+        allow_unauthenticated,
+        cors_origins,
+        sync_health,
+    )
+    .await?
+    .serve_with_shutdown(shutdown)
+    .await
 }
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "atlens" }))
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    let db_ok = tokio::time::timeout(Duration::from_secs(2), state.store.ping())
+        .await
+        .map(|res| res.is_ok())
+        .unwrap_or(false);
+
+    let bg_sync = match &state.sync_health {
+        Some(h) => h.snapshot(),
+        None => json!({ "enabled": false }),
+    };
+
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "ok": db_ok,
+            "service": "atlens",
+            "database": if db_ok { "ok" } else { "error" },
+            "backgroundSync": bg_sync,
+        })),
+    )
+        .into_response()
 }
 
 async fn status(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -884,12 +1066,15 @@ mod tests {
             return;
         }
         let store = Store::connect(&url).await.unwrap();
+        let sync_health = SyncHealth::new(30);
+        sync_health.record_success();
         let app = router(
             AppState {
                 store: store.clone(),
                 enable_sql: false,
                 verifier: TokenVerifier::new(Vec::new()),
                 embedder: None,
+                sync_health: Some(sync_health.clone()),
             },
             &[],
         )
@@ -1015,10 +1200,143 @@ mod tests {
             .unwrap();
         assert_eq!(ambig_http.status(), StatusCode::BAD_REQUEST);
 
+        // 6. GET /readyz verifies DB ping and surfaces backgroundSync health
+        let ready_ok = client.get(format!("{base}/readyz")).send().await.unwrap();
+        assert_eq!(ready_ok.status(), StatusCode::OK);
+        let ready_body: Value = ready_ok.json().await.unwrap();
+        assert_eq!(ready_body["ok"], true);
+        assert_eq!(ready_body["database"], "ok");
+        assert_eq!(ready_body["backgroundSync"]["enabled"], true);
+        assert_eq!(ready_body["backgroundSync"]["healthy"], true);
+        assert_eq!(ready_body["backgroundSync"]["consecutiveFailures"], 0);
+
+        sync_health.record_failure();
+        let ready_degraded = client.get(format!("{base}/readyz")).send().await.unwrap();
+        assert_eq!(ready_degraded.status(), StatusCode::OK);
+        let deg_body: Value = ready_degraded.json().await.unwrap();
+        assert_eq!(deg_body["backgroundSync"]["healthy"], false);
+        assert_eq!(deg_body["backgroundSync"]["consecutiveFailures"], 1);
+
         server.abort();
         for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
             let sql = format!("DELETE FROM {tbl} WHERE repo_did = $1");
             sqlx::query(&sql).bind(did).execute(&pool).await.unwrap();
         }
+    }
+
+    #[test]
+    fn sync_health_tracks_success_failure_and_staleness() {
+        let health = SyncHealth::new(10);
+        let initial = health.snapshot();
+        assert_eq!(initial["enabled"], true);
+        assert_eq!(initial["healthy"], true);
+        assert_eq!(initial["stale"], false);
+        assert_eq!(initial["consecutiveFailures"], 0);
+
+        health.record_failure();
+        let failed = health.snapshot();
+        assert_eq!(failed["healthy"], false);
+        assert_eq!(failed["consecutiveFailures"], 1);
+        assert!(failed["lastErrorAt"].is_string());
+
+        health.record_success();
+        let recovered = health.snapshot();
+        assert_eq!(recovered["healthy"], true);
+        assert_eq!(recovered["stale"], false);
+        assert_eq!(recovered["consecutiveFailures"], 0);
+        assert!(recovered["lastSuccessAt"].is_string());
+
+        // Simulate a stale last_success_at older than max(interval*3, 60)
+        {
+            let mut guard = health.inner.write().unwrap();
+            guard.last_success_at = Some(Utc::now() - chrono::Duration::seconds(120));
+        }
+        let stale = health.snapshot();
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["healthy"], false);
+
+        // Huge interval_secs must clamp to i64::MAX instead of wrapping negative
+        let huge = SyncHealth::new(u64::MAX);
+        huge.record_success();
+        let huge_snap = huge.snapshot();
+        assert_eq!(huge_snap["stale"], false);
+        assert_eq!(huge_snap["healthy"], true);
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_503_when_db_unreachable_without_leaking_credentials() {
+        let store = Store::connect_lazy_unreachable_for_test();
+        let app = router(
+            AppState {
+                store,
+                enable_sql: false,
+                verifier: TokenVerifier::new(Vec::new()),
+                embedder: None,
+                sync_health: None,
+            },
+            &[],
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let raw = resp.text().await.unwrap();
+        assert!(
+            !raw.contains("supersecret"),
+            "readyz must never leak DB credentials or raw connection errors: {raw}"
+        );
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["database"], "error");
+        assert_eq!(body["backgroundSync"], json!({ "enabled": false }));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_with_shutdown_exits_cleanly_on_signal() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        // Pick an ephemeral port by binding and dropping a temporary socket, or use port 0 via serve_with_shutdown
+        let handle = tokio::spawn(async move {
+            serve_with_shutdown(
+                "127.0.0.1:0",
+                store,
+                false,
+                vec![],
+                None,
+                false,
+                vec![],
+                None,
+                async move {
+                    let _ = rx.await;
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("serve_with_shutdown should exit promptly")
+            .expect("server task should not panic");
+        assert!(res.is_ok(), "serve_with_shutdown returned error: {res:?}");
     }
 }

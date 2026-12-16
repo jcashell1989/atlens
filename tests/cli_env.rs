@@ -56,6 +56,11 @@ fn serve_ignores_empty_and_whitespace_env_vars() {
             .env("ATLENS_EMBED_BATCH_SIZE", empty)
             .env("ATLENS_EMBED_CONCURRENCY", empty)
             .env("ATLENS_EMBED_MAX_CHUNKS_PER_TICK", empty)
+            .env("ATLENS_SYNC_INTERVAL_SECS", empty)
+            .env("ATLENS_SYNC_SPACES", empty)
+            .env("ATLENS_SYNC_NO_PUBLIC", empty)
+            .env("ATLENS_SYNC_NO_BLOBS", empty)
+            .env("ATLENS_SYNC_MAX_BLOB_BYTES", empty)
             .env("RUST_LOG", empty)
             .output()
             .expect("failed to run atlens serve");

@@ -244,6 +244,29 @@ impl Store {
         Ok(())
     }
 
+    /// Lightweight database connectivity check (`SELECT 1`) for `/readyz` probes.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .context("Database readiness check failed")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_lazy_unreachable_for_test() -> Self {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(150))
+            .connect_lazy("postgres://atlens:supersecret@127.0.0.1:1/atlens")
+            .expect("valid lazy test DSN");
+        Self {
+            pool,
+            readonly_pool: None,
+            has_sandbox_role: false,
+        }
+    }
+
     async fn probe_sandbox_role(&self) -> bool {
         let Ok(mut tx) = self.pool.begin().await else {
             return false;

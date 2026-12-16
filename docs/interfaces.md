@@ -15,7 +15,8 @@ export ATLENS_API_TOKENS='reader:read:$argon2id$...'
 
 | Method | Path | Scope | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/health`, `/healthz` | Public | Health check |
+| `GET` | `/health`, `/healthz` | Public | Liveness check |
+| `GET` | `/readyz` | Public | Readiness check (`SELECT 1` DB connectivity + background sync health) |
 | `GET` | `/status` | `read` | Record/blob/chunk counts, collections, sync cursors |
 | `GET` | `/collections` | `read` | List indexed collections across `public` and Spaces |
 | `GET` | `/collections/{collection}` | `read` | Infer schema for a collection (`?space=...`) |

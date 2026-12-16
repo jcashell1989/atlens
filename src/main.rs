@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use atlens::{
     config::{PdsCredentials, database_url, env_non_empty, non_empty},
@@ -17,6 +17,61 @@ use atlens::{
 };
 
 const DEFAULT_EMBED_MODEL: &str = "BAAI/bge-small-en-v1.5";
+const DEFAULT_MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Args, Debug, Clone)]
+struct SyncCliArgs {
+    /// Specific space URI(s) to sync (comma-separated or repeated; default: all spaces from listSpaces)
+    #[arg(long, env = "ATLENS_SYNC_SPACES", value_delimiter = ',')]
+    space: Vec<String>,
+    /// Skip syncing public repo collections
+    #[arg(
+        long,
+        env = "ATLENS_SYNC_NO_PUBLIC",
+        default_value_t = false,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = clap::ArgAction::Set,
+        value_parser = parse_bool_or_false
+    )]
+    no_public: bool,
+    /// Skip downloading and extracting text from referenced blobs
+    #[arg(
+        long,
+        env = "ATLENS_SYNC_NO_BLOBS",
+        default_value_t = false,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = clap::ArgAction::Set,
+        value_parser = parse_bool_or_false
+    )]
+    no_blobs: bool,
+    /// Maximum blob size in bytes to fetch & extract (default 16 MiB)
+    #[arg(
+        long,
+        env = "ATLENS_SYNC_MAX_BLOB_BYTES",
+        default_value_t = DEFAULT_MAX_BLOB_BYTES,
+        value_parser = parse_usize_or_default::<DEFAULT_MAX_BLOB_BYTES>
+    )]
+    max_blob_bytes: usize,
+}
+
+impl SyncCliArgs {
+    fn to_sync_options(&self) -> SyncOptions {
+        SyncOptions {
+            spaces: self
+                .space
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            include_public: !self.no_public,
+            index_blobs: !self.no_blobs,
+            max_blob_bytes: self.max_blob_bytes,
+        }
+    }
+}
 
 fn parse_u64_or_default<const DEFAULT: u64>(raw: &str) -> std::result::Result<u64, String> {
     let trimmed = raw.trim();
@@ -91,18 +146,8 @@ struct Cli {
 enum Commands {
     /// Sync Spaces (personalspace, etc.) and optional public repo into Postgres
     Sync {
-        /// Specific space URI(s) to sync (default: all spaces from listSpaces)
-        #[arg(long)]
-        space: Vec<String>,
-        /// Skip syncing public repo collections
-        #[arg(long)]
-        no_public: bool,
-        /// Skip downloading and extracting text from referenced blobs
-        #[arg(long)]
-        no_blobs: bool,
-        /// Maximum blob size in bytes to fetch & extract (default 16 MiB)
-        #[arg(long, default_value_t = 16 * 1024 * 1024)]
-        max_blob_bytes: usize,
+        #[command(flatten)]
+        sync_args: SyncCliArgs,
         /// Keep polling continuously on an interval
         #[arg(long)]
         watch: bool,
@@ -141,8 +186,10 @@ enum Commands {
         #[arg(long, env = "ATLENS_CORS_ORIGINS", value_delimiter = ',')]
         cors_origin: Vec<String>,
         /// Optional background sync interval in seconds (0 = disabled)
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, env = "ATLENS_SYNC_INTERVAL_SECS", default_value_t = 0, value_parser = parse_u64_or_default::<0>)]
         sync_interval_secs: u64,
+        #[command(flatten)]
+        sync_args: SyncCliArgs,
         /// Optional background embedding interval in seconds (0 = disabled; requires EMBED_URL)
         #[arg(long, env = "ATLENS_EMBED_INTERVAL_SECS", default_value_t = 0, value_parser = parse_u64_or_default::<0>)]
         embed_interval_secs: u64,
@@ -351,10 +398,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Sync {
-            space,
-            no_public,
-            no_blobs,
-            max_blob_bytes,
+            sync_args,
             watch,
             interval_secs,
         } => {
@@ -364,21 +408,29 @@ async fn main() -> Result<()> {
             let mut pds = PdsClient::new(&creds.pds_url)?;
             pds.login(&creds.identifier, &creds.password).await?;
 
-            let opts = SyncOptions {
-                spaces: space,
-                include_public: !no_public,
-                index_blobs: !no_blobs,
-                max_blob_bytes,
-            };
+            let opts = sync_args.to_sync_options();
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            if watch {
+                tokio::spawn(async move {
+                    shutdown_signal().await;
+                    info!("Received shutdown signal; stopping sync --watch after current cycle");
+                    let _ = shutdown_tx.send(true);
+                });
+            }
 
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 pds.ensure_fresh_session().await?;
                 let report = sync_once(&pds, &store, &opts).await?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 if !watch {
                     break;
                 }
-                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+                if sleep_or_shutdown(Duration::from_secs(interval_secs), &mut shutdown_rx).await {
+                    break;
+                }
             }
         }
         Commands::Serve {
@@ -390,6 +442,7 @@ async fn main() -> Result<()> {
             allow_unauthenticated,
             cors_origin,
             sync_interval_secs,
+            sync_args,
             embed_interval_secs,
             embed_batch_size,
             embed_concurrency,
@@ -416,47 +469,101 @@ async fn main() -> Result<()> {
                 )?);
             }
 
-            if sync_interval_secs > 0 {
+            let sync_setup = if sync_interval_secs > 0 {
                 let creds =
                     PdsCredentials::from_env_or_args(cli.pds_url, cli.identifier, cli.password)?;
+                let pds = PdsClient::new(&creds.pds_url)?;
+                let opts = sync_args.to_sync_options();
+                let health = http::SyncHealth::new(sync_interval_secs);
+                Some((creds, pds, opts, health))
+            } else {
+                None
+            };
+            let sync_health = sync_setup.as_ref().map(|(_, _, _, h)| h.clone());
+
+            let cors_origins: Vec<String> = cors_origin
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            // Validate bind address, auth policy, CORS origins, and bind the listening
+            // socket BEFORE spawning any background sync/embedding tasks.
+            let bound_server = http::BoundServer::bind(
+                &bind,
+                store.clone(),
+                !disable_sql,
+                tokens,
+                embedder.clone(),
+                allow_unauthenticated,
+                cors_origins,
+                sync_health,
+            )
+            .await?;
+
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut bg_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+            if let Some((creds, mut pds, opts, bg_health)) = sync_setup {
                 let bg_store = store.clone();
-                tokio::spawn(async move {
-                    let mut pds = match PdsClient::new(&creds.pds_url) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            error!(error = %e, "Background sync invalid PDS URL");
-                            return;
-                        }
-                    };
-                    let opts = SyncOptions::default();
+                let mut bg_shutdown = shutdown_rx.clone();
+                bg_handles.push(tokio::spawn(async move {
                     loop {
-                        if pds.did.is_none() {
-                            if let Err(e) = pds.login(&creds.identifier, &creds.password).await {
-                                error!(error = %e, "Background sync PDS login failed; will retry");
-                                tokio::time::sleep(Duration::from_secs(sync_interval_secs)).await;
-                                continue;
+                        if *bg_shutdown.borrow() {
+                            break;
+                        }
+                        let auth_ok = if pds.did.is_none() {
+                            match pds.login(&creds.identifier, &creds.password).await {
+                                Ok(_) => true,
+                                Err(e) => {
+                                    error!(error = %e, "Background sync PDS login failed; will retry");
+                                    bg_health.record_failure();
+                                    false
+                                }
                             }
-                        } else if let Err(e) = pds.ensure_fresh_session().await {
-                            error!(error = %e, "Background sync PDS token refresh failed; will retry");
-                            tokio::time::sleep(Duration::from_secs(sync_interval_secs)).await;
-                            continue;
+                        } else {
+                            match pds.ensure_fresh_session().await {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    error!(error = %e, "Background sync PDS token refresh failed; will retry");
+                                    bg_health.record_failure();
+                                    false
+                                }
+                            }
+                        };
+                        if auth_ok {
+                            match sync_once(&pds, &bg_store, &opts).await {
+                                Ok(r) => {
+                                    bg_health.record_success();
+                                    info!(?r, "Background sync complete");
+                                }
+                                Err(e) => {
+                                    bg_health.record_failure();
+                                    error!(error = %e, "Background sync error");
+                                }
+                            }
                         }
-                        match sync_once(&pds, &bg_store, &opts).await {
-                            Ok(r) => info!(?r, "Background sync complete"),
-                            Err(e) => error!(error = %e, "Background sync error"),
+                        if sleep_or_shutdown(Duration::from_secs(sync_interval_secs), &mut bg_shutdown).await {
+                            break;
                         }
-                        tokio::time::sleep(Duration::from_secs(sync_interval_secs)).await;
                     }
-                });
+                    info!("Background sync task stopped cleanly");
+                }));
             }
 
             if embed_interval_secs > 0 {
                 if let Some(bg_emb) = embedder.clone() {
                     let bg_store = store.clone();
-                    tokio::spawn(async move {
+                    let mut bg_shutdown = shutdown_rx.clone();
+                    bg_handles.push(tokio::spawn(async move {
                         // Give initial sync a brief head start before the first embed tick
-                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        if sleep_or_shutdown(Duration::from_secs(10), &mut bg_shutdown).await {
+                            info!("Background embedding task stopped cleanly");
+                            return;
+                        }
                         loop {
+                            if *bg_shutdown.borrow() {
+                                break;
+                            }
                             match bg_store
                                 .embed_pending_chunks(
                                     &bg_emb,
@@ -473,29 +580,52 @@ async fn main() -> Result<()> {
                                 Ok(_) => {}
                                 Err(e) => error!(error = %e, "Background embedding tick error"),
                             }
-                            tokio::time::sleep(Duration::from_secs(embed_interval_secs)).await;
+                            if sleep_or_shutdown(
+                                Duration::from_secs(embed_interval_secs),
+                                &mut bg_shutdown,
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
-                    });
+                        info!("Background embedding task stopped cleanly");
+                    }));
                 } else {
                     error!("--embed-interval-secs enabled, but --embed-url / EMBED_URL is not configured");
                 }
             }
 
-            let cors_origins: Vec<String> = cors_origin
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            http::serve(
-                &bind,
-                store,
-                !disable_sql,
-                tokens,
-                embedder,
-                allow_unauthenticated,
-                cors_origins,
-            )
-            .await?;
+            let signal_tx = shutdown_tx.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                info!("Shutdown signal received; draining HTTP server and background tasks");
+                let _ = signal_tx.send(true);
+            });
+
+            let mut http_shutdown = shutdown_rx.clone();
+            let serve_res = bound_server
+                .serve_with_shutdown(async move {
+                    if !*http_shutdown.borrow() {
+                        let _ = http_shutdown.changed().await;
+                    }
+                })
+                .await;
+
+            // Ensure background loops stop cleanly and abort any task that exceeds the deadline
+            let _ = shutdown_tx.send(true);
+            let shutdown_deadline = tokio::time::Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+            for mut handle in bg_handles {
+                if tokio::time::timeout_at(shutdown_deadline, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    warn!("Timed out waiting for background task during shutdown; aborting task");
+                    handle.abort();
+                }
+            }
+
+            serve_res?;
         }
         Commands::Mcp { disable_sql } => {
             let db_url = database_url(cli.database_url)?;
@@ -726,6 +856,45 @@ fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>> {
     }
 }
 
+async fn sleep_or_shutdown(
+    dur: Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => *shutdown_rx.borrow(),
+        res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +977,63 @@ mod tests {
         match cli_explicit.command {
             Commands::Query { mode, .. } => assert_eq!(mode.as_deref(), Some("fts")),
             _ => panic!("expected Query command"),
+        }
+    }
+    #[test]
+    fn serve_and_sync_share_sync_cli_flags() {
+        let serve_cli = Cli::try_parse_from([
+            "atlens",
+            "serve",
+            "--sync-interval-secs",
+            "30",
+            "--space",
+            "at:space/did:plc:abc/org.example/one",
+            "--space",
+            "at:space/did:plc:abc/org.example/two",
+            "--no-public",
+            "--no-blobs",
+            "--max-blob-bytes",
+            "4096",
+        ])
+        .unwrap();
+        match serve_cli.command {
+            Commands::Serve {
+                sync_interval_secs,
+                sync_args,
+                ..
+            } => {
+                assert_eq!(sync_interval_secs, 30);
+                let opts = sync_args.to_sync_options();
+                assert_eq!(
+                    opts.spaces,
+                    vec![
+                        "at:space/did:plc:abc/org.example/one",
+                        "at:space/did:plc:abc/org.example/two"
+                    ]
+                );
+                assert!(!opts.include_public);
+                assert!(!opts.index_blobs);
+                assert_eq!(opts.max_blob_bytes, 4096);
+            }
+            _ => panic!("expected Serve command"),
+        }
+
+        let sync_cli = Cli::try_parse_from([
+            "atlens",
+            "sync",
+            "--no-public",
+            "--max-blob-bytes",
+            "8192",
+        ])
+        .unwrap();
+        match sync_cli.command {
+            Commands::Sync { sync_args, .. } => {
+                let opts = sync_args.to_sync_options();
+                assert!(!opts.include_public);
+                assert!(opts.index_blobs);
+                assert_eq!(opts.max_blob_bytes, 8192);
+            }
+            _ => panic!("expected Sync command"),
         }
     }
 
