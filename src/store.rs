@@ -886,16 +886,28 @@ impl Store {
 
         // Fast chunk-based path when searching with `q` or `substring`
         if q.is_some() || sub.is_some() {
+            let resolved_q = match q {
+                Some(q_raw) => Some(self.resolve_fts_query(q_raw).await?),
+                None => None,
+            };
             let mut qb = QueryBuilder::new(
                 "WITH best_chunks AS (SELECT DISTINCT ON (c.space_uri, c.repo_did, c.collection, c.rkey) \
                  c.space_uri, c.repo_did, c.collection, c.rkey, c.blob_cid, c.chunk_index, c.content, ",
             );
-            if let Some(q_str) = q {
-                qb.push("ts_rank_cd(c.search_vec, websearch_to_tsquery('english', ");
-                qb.push_bind(q_str);
-                qb.push("))::real AS rank ");
-            } else {
-                qb.push("NULL::real AS rank ");
+            match &resolved_q {
+                Some(ResolvedFtsQuery::Websearch(q_san)) => {
+                    qb.push("ts_rank_cd(c.search_vec, websearch_to_tsquery('english', ");
+                    qb.push_bind(q_san.clone());
+                    qb.push("))::real AS rank ");
+                }
+                Some(ResolvedFtsQuery::Plain(q_plain)) => {
+                    qb.push("ts_rank_cd(c.search_vec, plainto_tsquery('english', ");
+                    qb.push_bind(q_plain.clone());
+                    qb.push("))::real AS rank ");
+                }
+                Some(ResolvedFtsQuery::SubstringFallback) | None => {
+                    qb.push("NULL::real AS rank ");
+                }
             }
             qb.push("FROM atproto_chunks c JOIN atproto_records r USING (space_uri, repo_did, collection, rkey) WHERE r.deleted_at IS NULL");
 
@@ -904,12 +916,31 @@ impl Store {
             }
             push_record_filters(&mut qb, params);
 
-            if let Some(q_str) = q {
-                qb.push(" AND (c.search_vec @@ websearch_to_tsquery('english', ");
-                qb.push_bind(q_str);
-                qb.push(") OR (c.blob_cid = '' AND c.chunk_index = 0 AND LOWER(r.rkey) = LOWER(");
-                qb.push_bind(q_str);
-                qb.push(")))");
+            if let (Some(q_raw), Some(res_q)) = (q, &resolved_q) {
+                match res_q {
+                    ResolvedFtsQuery::Websearch(q_san) => {
+                        qb.push(" AND (c.search_vec @@ websearch_to_tsquery('english', ");
+                        qb.push_bind(q_san.clone());
+                        qb.push(") OR (c.blob_cid = '' AND c.chunk_index = 0 AND LOWER(r.rkey) = LOWER(");
+                        qb.push_bind(q_raw);
+                        qb.push(")))");
+                    }
+                    ResolvedFtsQuery::Plain(q_plain) => {
+                        qb.push(" AND (c.search_vec @@ plainto_tsquery('english', ");
+                        qb.push_bind(q_plain.clone());
+                        qb.push(") OR (c.blob_cid = '' AND c.chunk_index = 0 AND LOWER(r.rkey) = LOWER(");
+                        qb.push_bind(q_raw);
+                        qb.push(")))");
+                    }
+                    ResolvedFtsQuery::SubstringFallback => {
+                        let pattern = format!("%{}%", escape_like(q_raw));
+                        qb.push(" AND (c.content ILIKE ");
+                        qb.push_bind(pattern);
+                        qb.push(" ESCAPE '\\' OR (c.blob_cid = '' AND c.chunk_index = 0 AND LOWER(r.rkey) = LOWER(");
+                        qb.push_bind(q_raw);
+                        qb.push(")))");
+                    }
+                }
             }
             if let Some(sub_str) = sub {
                 let pattern = format!("%{}%", escape_like(sub_str));
@@ -918,7 +949,10 @@ impl Store {
                 qb.push(" ESCAPE '\\'");
             }
 
-            if q.is_some() {
+            if matches!(
+                resolved_q,
+                Some(ResolvedFtsQuery::Websearch(_) | ResolvedFtsQuery::Plain(_))
+            ) {
                 qb.push(" ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, rank DESC, c.chunk_index ASC");
             } else {
                 qb.push(" ORDER BY c.space_uri, c.repo_did, c.collection, c.rkey, c.chunk_index ASC");
@@ -948,12 +982,20 @@ impl Store {
             qb.push_bind(offset);
 
             qb.push(") SELECT space_uri, repo_did, collection, rkey, cid, record, blob_cids, record_created_at, indexed_at, rank, NULLIF(blob_cid, '') AS matched_blob_cid, chunk_index AS matched_chunk_index, ");
-            if let Some(q_str) = q {
-                qb.push("ts_headline('english', content, websearch_to_tsquery('english', ");
-                qb.push_bind(q_str);
-                qb.push("), 'MaxFragments=2, MaxWords=26, MinWords=8') AS snippet ");
-            } else {
-                qb.push("LEFT(content, 240) AS snippet ");
+            match &resolved_q {
+                Some(ResolvedFtsQuery::Websearch(q_san)) => {
+                    qb.push("ts_headline('english', content, websearch_to_tsquery('english', ");
+                    qb.push_bind(q_san.clone());
+                    qb.push("), 'MaxFragments=2, MaxWords=26, MinWords=8') AS snippet ");
+                }
+                Some(ResolvedFtsQuery::Plain(q_plain)) => {
+                    qb.push("ts_headline('english', content, plainto_tsquery('english', ");
+                    qb.push_bind(q_plain.clone());
+                    qb.push("), 'MaxFragments=2, MaxWords=26, MinWords=8') AS snippet ");
+                }
+                Some(ResolvedFtsQuery::SubstringFallback) | None => {
+                    qb.push("LEFT(content, 240) AS snippet ");
+                }
             }
             qb.push("FROM ranked");
 
@@ -1179,71 +1221,7 @@ impl Store {
             self.query_vector(&vec_params, q_str, embedder)
         )?;
 
-        const RRF_K: f32 = 60.0;
-        // Single-token identifiers (ticket IDs like `PROJ-123`, filenames, error symbols)
-        // benefit from stronger lexical weight + direct rkey match boost over dense vector noise.
-        let looks_like_identifier = !q_str.contains(char::is_whitespace)
-            && q_str
-                .chars()
-                .any(|c| c.is_ascii_digit() || matches!(c, '-' | '_' | '/' | '.' | ':'));
-        let fts_weight: f32 = if looks_like_identifier { 2.5 } else { 1.0 };
-        let vec_weight: f32 = if looks_like_identifier { 0.6 } else { 1.0 };
-        let q_lower = q_str.to_ascii_lowercase();
-
-        type Key = (String, String, String, String);
-        let mut fused: HashMap<Key, (f32, RecordHit)> = HashMap::new();
-
-        for (idx, hit) in fts_hits.into_iter().enumerate() {
-            let mut score = fts_weight / (RRF_K + (idx as f32) + 1.0);
-            if hit.rkey.to_ascii_lowercase() == q_lower {
-                score += 0.15;
-            }
-            let key = (
-                hit.space_uri.clone(),
-                hit.repo_did.clone(),
-                hit.collection.clone(),
-                hit.rkey.clone(),
-            );
-            fused.insert(key, (score, hit));
-        }
-
-        for (idx, hit) in vec_hits.into_iter().enumerate() {
-            let mut score = vec_weight / (RRF_K + (idx as f32) + 1.0);
-            if hit.rkey.to_ascii_lowercase() == q_lower {
-                score += 0.15;
-            }
-            let key = (
-                hit.space_uri.clone(),
-                hit.repo_did.clone(),
-                hit.collection.clone(),
-                hit.rkey.clone(),
-            );
-            match fused.get_mut(&key) {
-                Some((existing_score, existing_hit)) => {
-                    *existing_score += score;
-                    existing_hit.vector_similarity = hit.vector_similarity;
-                    if existing_hit.snippet.is_none() {
-                        existing_hit.snippet = hit.snippet;
-                    }
-                }
-                None => {
-                    fused.insert(key, (score, hit));
-                }
-            }
-        }
-
-        let mut items: Vec<(f32, RecordHit)> = fused.into_values().collect();
-        items.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-        Ok(items
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(rrf, mut hit)| {
-                hit.rank = Some(rrf);
-                hit
-            })
-            .collect())
+        Ok(fuse_hybrid_hits(q_str, fts_hits, vec_hits, limit, offset))
     }
 
     pub async fn aggregate_records(
@@ -1298,9 +1276,24 @@ impl Store {
             qb.push_bind(until);
         }
         if let Some(q_str) = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            qb.push(" AND EXISTS (SELECT 1 FROM atproto_chunks c WHERE c.space_uri = r.space_uri AND c.repo_did = r.repo_did AND c.collection = r.collection AND c.rkey = r.rkey AND c.search_vec @@ websearch_to_tsquery('english', ");
-            qb.push_bind(q_str);
-            qb.push("))");
+            match self.resolve_fts_query(q_str).await? {
+                ResolvedFtsQuery::Websearch(q_san) => {
+                    qb.push(" AND EXISTS (SELECT 1 FROM atproto_chunks c WHERE c.space_uri = r.space_uri AND c.repo_did = r.repo_did AND c.collection = r.collection AND c.rkey = r.rkey AND c.search_vec @@ websearch_to_tsquery('english', ");
+                    qb.push_bind(q_san);
+                    qb.push("))");
+                }
+                ResolvedFtsQuery::Plain(q_plain) => {
+                    qb.push(" AND EXISTS (SELECT 1 FROM atproto_chunks c WHERE c.space_uri = r.space_uri AND c.repo_did = r.repo_did AND c.collection = r.collection AND c.rkey = r.rkey AND c.search_vec @@ plainto_tsquery('english', ");
+                    qb.push_bind(q_plain);
+                    qb.push("))");
+                }
+                ResolvedFtsQuery::SubstringFallback => {
+                    let pattern = format!("%{}%", escape_like(q_str));
+                    qb.push(" AND EXISTS (SELECT 1 FROM atproto_chunks c WHERE c.space_uri = r.space_uri AND c.repo_did = r.repo_did AND c.collection = r.collection AND c.rkey = r.rkey AND c.content ILIKE ");
+                    qb.push_bind(pattern);
+                    qb.push(" ESCAPE '\\')");
+                }
+            }
         }
 
         qb.push(" GROUP BY bucket_key ORDER BY cnt DESC, bucket_key ASC LIMIT ");
@@ -1512,6 +1505,47 @@ impl Store {
             "syncCursors": cursors,
         }))
     }
+
+    /// Resolves how a user query `q_raw` should execute against `atproto_chunks`:
+    /// - Uses `websearch_to_tsquery('english', sanitized)` when it yields a non-empty,
+    ///   non-purely-negated query (`querytree(...) <> 'T'`).
+    /// - Falls back to `plainto_tsquery('english', q_raw)` when `websearch_to_tsquery`
+    ///   becomes purely negated (e.g. `"the -Werror"`, `"-Wall or -Werror"`).
+    /// - Falls back to `pg_trgm` `ILIKE` when both `'english'` tsqueries are empty
+    ///   (e.g. stopword-only or symbol-only queries like `"::"` or `"-the"`).
+    async fn resolve_fts_query(&self, q_raw: &str) -> Result<ResolvedFtsQuery> {
+        let sanitized = sanitize_websearch_query(q_raw);
+        let row = sqlx::query(
+            r#"
+            SELECT
+                numnode(websearch_to_tsquery('english', $1)) AS ws_nodes,
+                querytree(websearch_to_tsquery('english', $1)) AS ws_tree,
+                numnode(plainto_tsquery('english', $2)) AS pl_nodes
+            "#,
+        )
+        .bind(&sanitized)
+        .bind(q_raw)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let ws_nodes: i32 = row.get("ws_nodes");
+        let ws_tree: String = row.get("ws_tree");
+        let pl_nodes: i32 = row.get("pl_nodes");
+
+        if ws_nodes > 0 && ws_tree != "T" {
+            Ok(ResolvedFtsQuery::Websearch(sanitized))
+        } else if pl_nodes > 0 {
+            Ok(ResolvedFtsQuery::Plain(q_raw.to_string()))
+        } else {
+            Ok(ResolvedFtsQuery::SubstringFallback)
+        }
+    }
+}
+
+enum ResolvedFtsQuery {
+    Websearch(String),
+    Plain(String),
+    SubstringFallback,
 }
 
 fn push_record_filters<'a>(qb: &mut QueryBuilder<'a, sqlx::Postgres>, params: &'a QueryParams) {
@@ -1566,6 +1600,176 @@ fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+/// Sanitizes queries before passing them to PostgreSQL `websearch_to_tsquery`:
+/// - Preserves properly closed `"..."` phrases verbatim.
+/// - Replaces unmatched or embedded `"` outside closed phrases with whitespace so
+///   quote parity stays synchronized with PostgreSQL's parser.
+/// - Quotes double-hyphen CLI flags (e.g. `--sync-interval-secs`) so they are
+///   parsed as positive phrases rather than double-negated expressions.
+/// - Quotes all leading-hyphen tokens when the entire query consists only of
+///   leading-hyphen tokens (e.g. `-Werror`, `-Wall -Werror`), preventing a
+///   purely negated `tsquery` (`!'werror'`).
+/// - Preserves intentional exclusions alongside positive terms (e.g. `proxy -timeout`).
+pub fn sanitize_websearch_query(q: &str) -> String {
+    let mut tokens: Vec<(String, bool)> = Vec::new();
+    let chars: Vec<char> = q.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '-' && chars.get(i + 1) == Some(&'"') {
+            // Preserve valid websearch negated phrases (`-"exact phrase"`) when closed.
+            if let Some(rel_close) = chars[i + 2..].iter().position(|&c| c == '"') {
+                let end = i + 2 + rel_close;
+                let phrase: String = chars[i..=end].iter().collect();
+                tokens.push((phrase, true));
+                i = end + 1;
+            } else {
+                // Unmatched quote after `-`: drop the stray `"` and keep `-` attached to the word.
+                let mut tok = String::from("-");
+                i += 2;
+                while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '"' {
+                    tok.push(chars[i]);
+                    i += 1;
+                }
+                tokens.push((tok, false));
+            }
+        } else if chars[i] == '"' {
+            // Only treat as a quoted phrase if a matching closing `"` exists.
+            if let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == '"') {
+                let end = i + 1 + rel_close;
+                let phrase: String = chars[i..=end].iter().collect();
+                tokens.push((phrase, true));
+                i = end + 1;
+            } else {
+                // Unmatched opening quote: drop it as whitespace so following tokens
+                // are still tokenized and flag-sanitized normally.
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '"' {
+                i += 1;
+            }
+            if i > start {
+                let tok: String = chars[start..i].iter().collect();
+                tokens.push((tok, false));
+            }
+            // If we stopped on an embedded quote inside a word (e.g. `foo"bar --baz`),
+            // consume the stray quote as a token separator unless it starts a closed phrase
+            // with whitespace before it.
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+        }
+    }
+
+    if tokens.is_empty() {
+        return String::new();
+    }
+
+    let all_leading_hyphen = tokens
+        .iter()
+        .all(|(tok, quoted)| !quoted && tok.starts_with('-'));
+
+    let quote_token = |tok: &str| {
+        let cleaned = tok.replace('"', "");
+        format!("\"{cleaned}\"")
+    };
+
+    tokens
+        .into_iter()
+        .map(|(tok, quoted)| {
+            if quoted {
+                tok
+            } else if all_leading_hyphen || tok.starts_with("--") {
+                quote_token(&tok)
+            } else {
+                tok
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Combines FTS and vector candidate lists using Reciprocal Rank Fusion (RRF),
+/// applying the exact-`rkey` boost at most once per unique record key.
+fn fuse_hybrid_hits(
+    q_str: &str,
+    fts_hits: Vec<RecordHit>,
+    vec_hits: Vec<RecordHit>,
+    limit: usize,
+    offset: usize,
+) -> Vec<RecordHit> {
+    const RRF_K: f32 = 60.0;
+    // Single-token identifiers (ticket IDs like `PROJ-123`, filenames, error symbols)
+    // benefit from stronger lexical weight + direct rkey match boost over dense vector noise.
+    let looks_like_identifier = !q_str.contains(char::is_whitespace)
+        && q_str
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '-' | '_' | '/' | '.' | ':'));
+    let fts_weight: f32 = if looks_like_identifier { 2.5 } else { 1.0 };
+    let vec_weight: f32 = if looks_like_identifier { 0.6 } else { 1.0 };
+
+    type Key = (String, String, String, String);
+    let mut fused: HashMap<Key, (f32, RecordHit)> = HashMap::new();
+
+    for (idx, hit) in fts_hits.into_iter().enumerate() {
+        let score = fts_weight / (RRF_K + (idx as f32) + 1.0);
+        let key = (
+            hit.space_uri.clone(),
+            hit.repo_did.clone(),
+            hit.collection.clone(),
+            hit.rkey.clone(),
+        );
+        fused.insert(key, (score, hit));
+    }
+
+    for (idx, hit) in vec_hits.into_iter().enumerate() {
+        let score = vec_weight / (RRF_K + (idx as f32) + 1.0);
+        let key = (
+            hit.space_uri.clone(),
+            hit.repo_did.clone(),
+            hit.collection.clone(),
+            hit.rkey.clone(),
+        );
+        match fused.get_mut(&key) {
+            Some((existing_score, existing_hit)) => {
+                *existing_score += score;
+                existing_hit.vector_similarity = hit.vector_similarity;
+                if existing_hit.snippet.is_none() {
+                    existing_hit.snippet = hit.snippet;
+                }
+            }
+            None => {
+                fused.insert(key, (score, hit));
+            }
+        }
+    }
+
+    for (score, hit) in fused.values_mut() {
+        if hit.rkey.eq_ignore_ascii_case(q_str) {
+            *score += 0.15;
+        }
+    }
+
+    let mut items: Vec<(f32, RecordHit)> = fused.into_values().collect();
+    items.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    items
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(rrf, mut hit)| {
+            hit.rank = Some(rrf);
+            hit
+        })
+        .collect()
 }
 
 fn json_type_name(v: &Value) -> &'static str {
@@ -2360,5 +2564,303 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(search_vec_tables, vec!["atproto_chunks"]);
+    }
+
+    #[test]
+    fn sanitizes_cli_flag_and_all_negated_fts_queries() {
+        assert_eq!(
+            sanitize_websearch_query("--sync-interval-secs"),
+            "\"--sync-interval-secs\""
+        );
+        assert_eq!(sanitize_websearch_query("-Werror"), "\"-Werror\"");
+        assert_eq!(
+            sanitize_websearch_query("-Wall -Werror"),
+            "\"-Wall\" \"-Werror\""
+        );
+        assert_eq!(
+            sanitize_websearch_query("atlens --sync-interval-secs"),
+            "atlens \"--sync-interval-secs\""
+        );
+        // Intentional exclusion alongside positive term is preserved
+        assert_eq!(sanitize_websearch_query("proxy -timeout"), "proxy -timeout");
+        assert_eq!(
+            sanitize_websearch_query("\"exact phrase\" --no-blobs"),
+            "\"exact phrase\" \"--no-blobs\""
+        );
+        // Unclosed and embedded quotes cannot break quote parity or expose flags as negations
+        assert_eq!(sanitize_websearch_query("\"-flag"), "\"-flag\"");
+        assert_eq!(sanitize_websearch_query("\"--flag"), "\"--flag\"");
+        assert_eq!(sanitize_websearch_query("\"unclosed quote"), "unclosed quote");
+        assert_eq!(
+            sanitize_websearch_query("foo\"bar --baz"),
+            "foo bar \"--baz\""
+        );
+        // Negated quoted phrases stay intact while unclosed `-"...` stays safe
+        assert_eq!(
+            sanitize_websearch_query("proxy -\"exact phrase\""),
+            "proxy -\"exact phrase\""
+        );
+        assert_eq!(sanitize_websearch_query("-\"unclosed"), "\"-unclosed\"");
+    }
+
+    #[test]
+    fn fuse_hybrid_hits_applies_exact_rkey_boost_once() {
+        let make_hit = |rkey: &str| RecordHit {
+            space_uri: "public".to_string(),
+            repo_did: "did:plc:test".to_string(),
+            collection: "org.example.note".to_string(),
+            rkey: rkey.to_string(),
+            cid: "cid1".to_string(),
+            record: json!({}),
+            blob_cids: Vec::new(),
+            record_created_at: None,
+            indexed_at: Utc::now(),
+            rank: Some(1.0),
+            fts_rank: Some(1.0),
+            vector_similarity: Some(0.9),
+            snippet: Some("snippet".to_string()),
+            matched_blob_cid: None,
+            matched_chunk_index: Some(0),
+        };
+
+        let hits = fuse_hybrid_hits(
+            "PROJ-123",
+            vec![make_hit("PROJ-123")],
+            vec![make_hit("PROJ-123")],
+            10,
+            0,
+        );
+        assert_eq!(hits.len(), 1);
+        let expected = (2.5 / 61.0) + (0.6 / 61.0) + 0.15;
+        let actual = hits[0].rank.unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected single +0.15 rkey boost ({expected}), got {actual}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fts_handles_cli_flags_and_stopword_symbol_fallback_in_postgres() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect(&url).await.unwrap();
+        let space = "at:space/test/issue-11-fts-flags";
+        let did = "did:plc:testissue11fts";
+        let collection = "org.example.agent.session";
+
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+
+        let flag_rec = json!({
+            "$type": collection,
+            "title": "Build flags and serve options",
+            "body": "Use atlens serve --sync-interval-secs 30 and compile with -Wall -Werror and std::io::Result"
+        });
+        let unrelated_rec = json!({
+            "$type": collection,
+            "title": "Unrelated pasta recipe",
+            "body": "Boil salted water and simmer tomatoes with basil"
+        });
+        store
+            .upsert_record(space, did, collection, "flag-doc", "cid-f1", Some("r1"), &flag_rec)
+            .await
+            .unwrap();
+        store
+            .upsert_record(
+                space,
+                did,
+                collection,
+                "pasta-doc",
+                "cid-f2",
+                Some("r2"),
+                &unrelated_rec,
+            )
+            .await
+            .unwrap();
+
+        // 1. Leading `--` flag query
+        let hits_long = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("--sync-interval-secs".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits_long.len(), 1);
+        assert_eq!(hits_long[0].rkey, "flag-doc");
+
+        // 2. Leading `-` flag query (`-Werror` must match flag-doc, not pasta-doc)
+        let hits_short = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("-Werror".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits_short.len(), 1);
+        assert_eq!(hits_short[0].rkey, "flag-doc");
+
+        // 3. Symbol-only query (`::`) falls back to pg_trgm ILIKE
+        let hits_symbol = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("::".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits_symbol.len(), 1);
+        assert_eq!(hits_symbol[0].rkey, "flag-doc");
+
+        // 4. Purely negated queries (`the -Werror`, `-Wall or -Werror`, `:: -Werror`, `"-Werror`)
+        //    must fall back cleanly instead of matching unrelated pasta-doc
+        for negated_q in ["the -Werror", "-Wall or -Werror", ":: -Werror", "\"-Werror"] {
+            let hits = store
+                .query_records(
+                    &QueryParams {
+                        space_uri: Some(space.to_string()),
+                        repo_did: Some(did.to_string()),
+                        q: Some(negated_q.to_string()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "query {negated_q:?} should match only flag-doc");
+            assert_eq!(hits[0].rkey, "flag-doc");
+        }
+        // Purely negated query with absent terms must return 0 rows, not match unrelated rows
+        let hits_absent_neg = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("-Wnonexistent or -Wother".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hits_absent_neg.is_empty());
+
+        // 5. Stopword flag (`-the`) with no match should not match unrelated rows
+        let hits_stopword_flag = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("-the".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hits_stopword_flag.is_empty());
+
+        // 6. Combining symbol-only `q` with `substring` composes both filters
+        let hits_combined = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("::".to_string()),
+                    substring: Some("Result".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits_combined.len(), 1);
+        assert_eq!(hits_combined[0].rkey, "flag-doc");
+
+        let hits_combined_miss = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("::".to_string()),
+                    substring: Some("basil".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hits_combined_miss.is_empty());
+
+        // 6b. Negated quoted phrase exclusion (`build -"serve options"`) excludes flag-doc
+        let hits_neg_phrase = store
+            .query_records(
+                &QueryParams {
+                    space_uri: Some(space.to_string()),
+                    repo_did: Some(did.to_string()),
+                    q: Some("build -\"serve options\"".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hits_neg_phrase.is_empty());
+
+        // 7. aggregate_records also handles flag, negated, and symbol-only `q`
+        for agg_q in ["--sync-interval-secs", "the -Werror", "::"] {
+            let buckets = store
+                .aggregate_records(&AggregateParams {
+                    group_by: "title".to_string(),
+                    space_uri: Some(space.to_string()),
+                    collection: Some(collection.to_string()),
+                    contains: None,
+                    q: Some(agg_q.to_string()),
+                    since: None,
+                    until: None,
+                    sum_field: None,
+                    limit: Some(10),
+                })
+                .await
+                .unwrap();
+            assert_eq!(buckets.len(), 1, "aggregate q={agg_q:?} should match only flag-doc");
+            assert_eq!(buckets[0].key, "Build flags and serve options");
+            assert_eq!(buckets[0].count, 1);
+        }
+
+        for tbl in ["atproto_chunks", "atproto_blobs", "atproto_records"] {
+            let sql = format!("DELETE FROM {tbl} WHERE space_uri = $1 AND repo_did = $2");
+            sqlx::query(&sql)
+                .bind(space)
+                .bind(did)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
     }
 }

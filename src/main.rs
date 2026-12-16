@@ -185,9 +185,9 @@ enum Commands {
         /// Search query (uses --mode: fts | vector | hybrid)
         #[arg(short = 'q', long)]
         q: Option<String>,
-        /// Search mode: fts | vector | hybrid
-        #[arg(long, default_value = "fts")]
-        mode: String,
+        /// Search mode: fts | vector | hybrid (defaults to hybrid when EMBED_URL is set, otherwise fts)
+        #[arg(long)]
+        mode: Option<String>,
         /// Case-insensitive exact substring/symbol match
         #[arg(long)]
         substring: Option<String>,
@@ -491,11 +491,16 @@ async fn main() -> Result<()> {
                 Some(raw) => Some(serde_json::from_str(&raw).context("Invalid --contains JSON")?),
                 None => None,
             };
-            let search_mode = match mode.to_ascii_lowercase().as_str() {
-                "fts" => SearchMode::Fts,
-                "vector" => SearchMode::Vector,
-                "hybrid" => SearchMode::Hybrid,
-                other => anyhow::bail!("Invalid --mode '{other}' (expected fts, vector, or hybrid)"),
+            let search_mode = match non_empty(mode).as_deref().map(str::trim) {
+                None => None,
+                Some(m) => Some(match m.to_ascii_lowercase().as_str() {
+                    "fts" => SearchMode::Fts,
+                    "vector" => SearchMode::Vector,
+                    "hybrid" => SearchMode::Hybrid,
+                    other => {
+                        anyhow::bail!("Invalid --mode '{other}' (expected fts, vector, or hybrid)")
+                    }
+                }),
             };
             let since_dt = parse_opt_dt(since)?;
             let until_dt = parse_opt_dt(until)?;
@@ -507,7 +512,7 @@ async fn main() -> Result<()> {
                         collection,
                         contains: contains_val,
                         q,
-                        mode: Some(search_mode),
+                        mode: search_mode,
                         substring,
                         search_blobs: Some(!no_blobs),
                         since: since_dt,
@@ -732,6 +737,21 @@ mod tests {
                 }
                 _ => panic!("expected Serve command"),
             }
+        }
+    }
+
+    #[test]
+    fn query_mode_defaults_to_none_for_auto_hybrid() {
+        let cli = Cli::try_parse_from(["atlens", "query", "-q", "proxy"]).unwrap();
+        match cli.command {
+            Commands::Query { mode, .. } => assert_eq!(mode, None),
+            _ => panic!("expected Query command"),
+        }
+        let cli_explicit =
+            Cli::try_parse_from(["atlens", "query", "-q", "proxy", "--mode", "fts"]).unwrap();
+        match cli_explicit.command {
+            Commands::Query { mode, .. } => assert_eq!(mode.as_deref(), Some("fts")),
+            _ => panic!("expected Query command"),
         }
     }
 }
